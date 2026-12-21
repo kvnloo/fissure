@@ -69,17 +69,21 @@ def _row_sums_if_integer_counts(mat):
         if np.issubdtype(data.dtype, np.integer):
             if int(data.min()) < 0:
                 return None, True
-        else:
+        elif np.issubdtype(data.dtype, np.floating):
             if not np.isfinite(data).all() or float(data.min()) < 0.0:
                 return None, True
             if not np.array_equal(data, np.trunc(data)):
                 return None, True
+        else:
+            return None, True
         vals = np.asarray(mat.sum(axis=1), dtype=np.float64).ravel()
     elif isinstance(mat, np.ndarray):
         if mat.ndim != 2 or mat.shape[0] == 0 or mat.shape[1] == 0:
             return None, False
-        n_rows = mat.shape[0]
         is_int_dtype = np.issubdtype(mat.dtype, np.integer)
+        if not (is_int_dtype or np.issubdtype(mat.dtype, np.floating)):
+            return None, True
+        n_rows = mat.shape[0]
         vals = np.empty(n_rows, dtype=np.float64)
         chunk = 4096
         for start in range(0, n_rows, chunk):
@@ -99,6 +103,32 @@ def _row_sums_if_integer_counts(mat):
     if np.allclose(vals, vals[0]):
         return None, False
     return vals, False
+
+
+def _obs_numeric_counts(col, n_obs: int) -> Optional[np.ndarray]:
+    """Extract a finite, non-negative, non-constant 1D float64 array from an obs column."""
+    raw = col if hasattr(col, "dtype") else np.asarray(col)
+    dt = raw.dtype
+    if getattr(dt, "name", None) == "category":
+        return None
+    kind = getattr(dt, "kind", None)
+    if kind in ("i", "u", "f"):
+        vals = np.asarray(raw, dtype=np.float64) if isinstance(dt, np.dtype) else raw.to_numpy(dtype=np.float64, na_value=np.nan)
+    elif kind == "O" and not str(dt).startswith(("string", "str")):
+        arr = np.asarray(raw)
+        if arr.ndim != 1 or len(arr) != n_obs or any(isinstance(v, (bool, np.bool_, str, bytes)) for v in arr):
+            return None
+        try:
+            vals = np.asarray(arr, dtype=np.float64)
+        except (TypeError, ValueError):
+            return None
+    else:
+        return None
+    if vals.ndim != 1 or len(vals) != n_obs or not np.isfinite(vals).all() or float(vals.min()) < 0.0:
+        return None
+    if np.allclose(vals, vals[0]):
+        return None
+    return vals
 
 
 def _extract_library_sizes(adata):
@@ -123,10 +153,9 @@ def _extract_library_sizes(adata):
     if obs is not None:
         for col in ("total_counts", "n_counts", "nCount_RNA"):
             if col in obs:
-                vals = np.asarray(obs[col], dtype=np.float64)
-                if vals.ndim == 1 and len(vals) == adata.n_obs and np.isfinite(vals).all() and float(vals.min()) >= 0.0:
-                    if not np.allclose(vals, vals[0]):
-                        return vals, f"obs[{col!r}]", False, False
+                vals = _obs_numeric_counts(obs[col], adata.n_obs)
+                if vals is not None:
+                    return vals, f"obs[{col!r}]", False, False
 
     raw = getattr(adata, "raw", None)
     if raw is not None and getattr(raw, "X", None) is not None:
