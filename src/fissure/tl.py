@@ -126,10 +126,12 @@ def _obs_numeric_counts(col, n_obs: int) -> Optional[np.ndarray]:
             else raw.to_numpy(dtype=np.float64, na_value=np.nan)
         )
     elif dt.kind == "O":
-        if not all(isinstance(v, numbers.Real) and not isinstance(v, (bool, np.bool_)) for v in raw):
+        arr = raw.to_numpy(copy=False) if hasattr(raw, "to_numpy") else raw
+        types = set(map(type, arr))
+        if not all(issubclass(t, numbers.Real) and not issubclass(t, (bool, np.bool_)) for t in types):
             return None
         try:
-            vals = np.asarray(raw, dtype=np.float64)
+            vals = np.asarray(arr, dtype=np.float64)
         except (TypeError, ValueError, OverflowError):
             return None
     else:

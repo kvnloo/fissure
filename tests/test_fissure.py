@@ -817,7 +817,7 @@ def test_v080_depth_association_rejects_bool_and_non_numeric_inputs():
         pd.Categorical(valid_counts.astype(np.int64)),
         pd.Series([100, 200] * 39 + [100, pd.NA], index=idx, dtype=object),
         pd.Series([True, False] * 40, index=idx, dtype=object),
-        pd.Series([100.0] * 79 + [500.0 + 1j], index=idx, dtype=object),
+        pd.Series([100.0] * 79 + [np.complex128(500.0 + 1j)], index=idx, dtype=object),
         np.array([True, False] * 40, dtype=bool),
         pd.array([True, False] * 39 + [True, pd.NA], dtype="boolean"),
         pd.array([100, 200] * 39 + [100, pd.NA], dtype="Int64"),
