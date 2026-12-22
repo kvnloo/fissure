@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import numbers
 import warnings
 from typing import Any, Optional
 
@@ -106,25 +107,34 @@ def _row_sums_if_integer_counts(mat):
 
 
 def _obs_numeric_counts(col, n_obs: int) -> Optional[np.ndarray]:
-    """Extract a finite, non-negative, non-constant 1D float64 array from an obs column."""
+    """Extract a finite, non-negative, non-constant 1D float64 array from an obs column.
+
+    Categorical columns (including numeric categories) are intentionally
+    rejected because ``obs`` categoricals represent discrete group labels
+    rather than continuous sequencing depth.
+    """
     raw = col if hasattr(col, "dtype") else np.asarray(col)
-    dt = raw.dtype
-    if getattr(dt, "name", None) == "category":
+    if raw.ndim != 1 or len(raw) != n_obs or n_obs == 0:
         return None
-    kind = getattr(dt, "kind", None)
-    if kind in ("i", "u", "f"):
-        vals = np.asarray(raw, dtype=np.float64) if isinstance(dt, np.dtype) else raw.to_numpy(dtype=np.float64, na_value=np.nan)
-    elif kind == "O" and not str(dt).startswith(("string", "str")):
-        arr = np.asarray(raw)
-        if arr.ndim != 1 or len(arr) != n_obs or any(isinstance(v, (bool, np.bool_, str, bytes)) for v in arr):
+    dt = raw.dtype
+    if dt.name == "category":
+        return None
+    if dt.kind in ("i", "u", "f"):
+        vals = (
+            np.asarray(raw, dtype=np.float64)
+            if isinstance(dt, np.dtype)
+            else raw.to_numpy(dtype=np.float64, na_value=np.nan)
+        )
+    elif dt.kind == "O":
+        if not all(isinstance(v, numbers.Real) and not isinstance(v, (bool, np.bool_)) for v in raw):
             return None
         try:
-            vals = np.asarray(arr, dtype=np.float64)
-        except (TypeError, ValueError):
+            vals = np.asarray(raw, dtype=np.float64)
+        except (TypeError, ValueError, OverflowError):
             return None
     else:
         return None
-    if vals.ndim != 1 or len(vals) != n_obs or not np.isfinite(vals).all() or float(vals.min()) < 0.0:
+    if not np.isfinite(vals).all() or float(vals.min()) < 0.0:
         return None
     if np.allclose(vals, vals[0]):
         return None
