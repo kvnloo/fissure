@@ -353,6 +353,46 @@ def _shape_moments(within, axes):
     return shape, float(np.sum(omitted * omitted)) if len(axes) < len(within) else 0.0
 
 
+
+def _longest_eig_py(block):
+    """Largest eigenvalue of a block's scatter matrix, cached on the block."""
+    cached = getattr(block, "_longest_cache", None)
+    if cached is not None:
+        return cached
+    if block.factor is not None and len(block.factor) < len(block.mean):
+        if len(block.factor) == 0:
+            val = 0.0
+        else:
+            val = float(np.linalg.eigvalsh(block.factor @ block.factor.T)[-1])
+    else:
+        val = float(np.linalg.eigvalsh(block.to_dense())[-1])
+    block._longest_cache = max(0.0, val)
+    return block._longest_cache
+
+
+def _stretched_py(block, along):
+    """Probability that a direction is the longest axis of a block, given the scatter along it."""
+    trace = block.trace()
+    if not trace > 0.0:
+        return 0.0
+    free = block.count - 1.0
+    if not free > 0.0:
+        return 0.0
+    square = block.inner(block)
+    share = square / trace**2
+    typical = trace * max(0.0, share - (1.0 - share) * (1.0 + 2.0 * share) / free)
+    if along <= typical * (1.0 + 2.0**-33):
+        return 0.0
+    longest = _longest_eig_py(block)
+    rest = trace - longest
+    other = max(0.0, square - longest**2) / rest if rest > 2.0**-33 * longest else 0.0
+    if longest <= other * (1.0 + 2.0**-33):
+        return 0.0
+    longest *= 1.0 - rest / (free * (longest - other))
+    span = longest - typical
+    return min(1.0, (along - typical) * span / (span**2 + 2.0 * longest**2 / free)) if span > 0.0 else 0.0
+
+
 @dataclass
 class _Contact:
     """The terms of a merge test that depend on the two blocks alone."""
@@ -365,6 +405,8 @@ class _Contact:
     memory: float
     resolved: float
     noise: float
+    reach_fn: object = None
+    _reach_cache: object = None
 
     def overlap(self):
         odds = self.residual * self.missing
@@ -373,6 +415,23 @@ class _Contact:
             chart = np.logaddexp(math.log(odds) if odds else -math.inf, -self.spread) - math.log1p(odds)
         chart += self.memory - math.log1p(self.innovation / (1.0 + self.residual))
         return float(np.logaddexp(self.noise, max(self.resolved, chart)))
+
+
+    def get_reach(self):
+        if self._reach_cache is None:
+            self._reach_cache = self.reach_fn() if self.reach_fn is not None else -math.inf
+        return self._reach_cache
+
+    def margin(self, leaving=0.0, wider=0.0):
+        b = self.base + wider
+        ov = self.overlap()
+        m = b + ov
+        lv = leaving * math.exp(wider) / (1.0 + self.residual)
+        if lv > 0.0:
+            m = max(m, math.log(lv * math.pi**2 / 3.0))
+        if m >= 0.0:
+            return m
+        return max(m, min(b, 0.0) + self.get_reach())
 
 
 @dataclass
@@ -525,7 +584,13 @@ class _Background:
         gap = max(-math.expm1(-phase) + math.exp(-phase) * (trace**2 / square * (off + seen)), tiny)
         memory = math.log(max(2.0 - gap, tiny)) - math.log(gap)
         resolved = precision + prior - distance - spread - innovation
-        return _Contact(base, residual, spread, innovation, missing, memory, resolved, local_noise + math.log(missing))
+        def _reach_lazy(l=left, r=right, ax=axis, al=along, bg=self):
+            lon = l.count * _stretched_py(l, al[0]) + r.count * _stretched_py(r, al[1])
+            if lon > 0.0:
+                pos = np.concatenate([bg._positions(block, ax) for block in (l, r)])
+                lon *= _one_mode(len(pos), *_halves(pos)) / (l.count + r.count)
+            return _log_odds(lon)
+        return _Contact(base, residual, spread, innovation, missing, memory, resolved, local_noise + math.log(missing), _reach_lazy)
 
 
 def _sum_scatter(parts, d):
@@ -1139,7 +1204,7 @@ def coarsen(x, eigenvalues, owner, z, w, energy, variation, clock, state=None):
             tested[key] = background.contact(parts[i], parts[j], _stretch(log_clock, *geometry), geometry[0])
         return tested[key]
 
-    def closed(asked, home, overlap):
+    def closed(asked, home, overlap, reach_arr, total):
         """Which of some blocks show an interface against all others in the same home."""
         out = set()
         for i in asked:
@@ -1152,7 +1217,12 @@ def coarsen(x, eigenvalues, owner, z, w, energy, variation, clock, state=None):
             if key not in faces:
                 rest_sites = np.concatenate([group[j] for j in others])
                 faces[key] = _pair(w, energy, variation, group[i], rest_sites)
-            if _stretch(log_clock, *faces[key]) + overlap[i] < 0.0:
+            f = faces[key]
+            b = _stretch(log_clock, *f)
+            m0 = max(b + overlap[i], min(b, 0.0) + reach_arr[i])
+            lv = total[i] / volume[i] / (1.0 + f[0]) if total[i] > 0.0 else 0.0
+            ml = math.log(lv * math.pi**2 / 3.0) if lv > 0.0 else -math.inf
+            if float(np.logaddexp(m0, ml)) < 0.0:
                 out.add(i)
         return out
 
@@ -1162,7 +1232,7 @@ def coarsen(x, eigenvalues, owner, z, w, energy, variation, clock, state=None):
         while True:
             among = [{j: c for j, c in row.items() if j in inside} if i in inside else {} for i, row in enumerate(links)]
             total = np.array([sum(row.values()) for row in among])
-            overlap, home, wide = np.full(k, -math.inf), np.full(k, -1), []
+            overlap, reach_arr, home, wide = np.full(k, -math.inf), np.full(k, -math.inf), np.full(k, -1), []
             for i in inside:
                 home[i] = i
             for t, (i, j) in enumerate(_frontier(links, volume, inside)):
@@ -1170,13 +1240,21 @@ def coarsen(x, eigenvalues, owner, z, w, energy, variation, clock, state=None):
                 here = contact(i, j)
                 own = here.overlap()
                 overlap[i], overlap[j] = max(overlap[i], own), max(overlap[j], own)
-                margin = here.base + own + math.log(_dc_bypass(among, i, j, total))
+                direct = among[i][j]
+                leaving = direct / min(volume[i], volume[j])
+                margin = here.margin(leaving)
+                if here._reach_cache is not None:
+                    reach_arr[i] = max(reach_arr[i], here._reach_cache)
+                    reach_arr[j] = max(reach_arr[j], here._reach_cache)
+                a, b = max(0.0, total[i] - direct), max(0.0, total[j] - direct)
+                if a * b > 0.0 and here.margin(leaving, math.log1p(a * b / (a + b) / direct)) >= 0.0:
+                    margin = here.margin(leaving, math.log(_dc_bypass(among, i, j, total)))
                 if margin >= 0.0:
                     wide.append((margin, -t, i, j))
             if not wide:
                 return None
             first = sorted({idx for _, _, a, b in wide for idx in (a, b)})
-            out = closed(first, home, overlap) or closed(sorted(inside - set(first)), home, overlap)
+            out = closed(first, home, overlap, reach_arr, total) or closed(sorted(inside - set(first)), home, overlap, reach_arr, total)
             if not out:
                 margin, _, i, j = max(wide)
                 return i, j, margin
@@ -1185,7 +1263,7 @@ def coarsen(x, eigenvalues, owner, z, w, energy, variation, clock, state=None):
     while True:
         for i, j in _frontier(links, volume):
             here = contact(i, j)
-            margin = here.base + here.overlap()
+            margin = here.margin(links[i][j] / min(volume[i], volume[j]))
             if margin >= 0.0:
                 break
         else:

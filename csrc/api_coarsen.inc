@@ -5,6 +5,11 @@ extern "C" void* fissure_arrange(i64 n, const i64* ptr, const u16* col, const do
   guard([&] { g = std::make_unique<Solver>(Csr{n, ptr, col, w}, v, label, k, threads); });
   return g.release();
 }
+extern "C" void* fissure_arrange_device(i64 n, const i64* ptr, const u16* col, const double* w, const double* v, const i32* label, i64 k, int threads) {
+  std::unique_ptr<Solver> g;
+  guard([&] { g = std::make_unique<Solver>(Csr{n, ptr, col, w}, v, label, k, threads, true); });
+  return g.release();
+}
 extern "C" void fissure_arrange_free(void* handle) { delete static_cast<Solver*>(handle); }
 
 // Contacts that keep one thread busy.

@@ -212,6 +212,41 @@ def _scale_distance(av, bv, a, b, rank):
     return 0.5 * rank * (affinity + a * (first - la) + b * (second - lb))
 
 
+
+def _stretched(block, along):
+    """Probability that a direction is the longest axis of a block, given the scatter along it."""
+    trace = block.trace
+    if not trace > 0.0:
+        return 0.0
+    free, square = block.count - 1.0, _square(block)
+    if not free > 0.0:
+        return 0.0
+    share = square / trace**2
+    typical = trace * max(0.0, share - (1.0 - share) * (1.0 + 2.0 * share) / free)
+    if along <= typical * (1.0 + 2.0**-33):
+        return 0.0
+    if block.longest is None:
+        found = np.empty(1)
+        block.source._call("fissure_longest", block.source.ready(block), found)
+        block.longest = float(found[0])
+    longest, rest = block.longest, trace - block.longest
+    other = max(0.0, square - longest**2) / rest if rest > 2.0**-33 * longest else 0.0
+    if longest <= other * (1.0 + 2.0**-33):
+        return 0.0
+    longest *= 1.0 - rest / (free * (longest - other))
+    span = longest - typical
+    return min(1.0, (along - typical) * span / (span**2 + 2.0 * longest**2 / free)) if span > 0.0 else 0.0
+
+
+def _compute_stretched_reach(left, right, meeting):
+    """Unimodal longest-axis reach log-odds, evaluated lazily when diffusion and overlap do not merge."""
+    longest = sum(block.count * _stretched(block, along) for block, along in zip((left, right), meeting.along))
+    if longest > 0.0:
+        halves, _ = left.source.line(left, right, meeting.axis, meeting.along)
+        longest *= _one_mode(left.count + right.count, *halves) / (left.count + right.count)
+    return _log_odds(longest)
+
+
 @dataclass
 class _Contact:
     """The terms of a merge test that depend on the two blocks alone."""
@@ -225,6 +260,8 @@ class _Contact:
     memory: float
     resolved: float
     noise: float
+    reach_fn: object = None
+    _reach_cache: object = None
 
     def overlap(self):
         """Log odds that both are one population, from their positions and spreads.
@@ -241,8 +278,21 @@ class _Contact:
         chart += self.memory - math.log1p(self.innovation / (1.0 + self.residual))
         return float(np.logaddexp(self.noise, max(self.resolved, chart)))
 
-    def margin(self):
-        return self.base + self.overlap()
+    def get_reach(self):
+        if self._reach_cache is None:
+            self._reach_cache = self.reach_fn() if self.reach_fn is not None else -math.inf
+        return self._reach_cache
+
+    def margin(self, leaving=0.0, wider=0.0):
+        b = self.base + wider
+        ov = self.overlap()
+        m = b + ov
+        lv = leaving * math.exp(wider) / (1.0 + self.residual)
+        if lv > 0.0:
+            m = max(m, math.log(lv * math.pi**2 / 3.0))
+        if m >= 0.0:
+            return m
+        return max(m, min(b, 0.0) + self.get_reach())
 
 
 def _stretch(clock, residual, conductance, perimeter, mass):
@@ -340,7 +390,7 @@ class _Background:
         distance = 0.25 * self.rank * float(delta @ delta) / (av + bv)
         resolved = precision + prior - distance - spread - innovation
         noise = local_noise + math.log(missing)
-        return _Contact(meeting, _stretch(clock, residual, conductance, perimeter, mass), residual, spread, innovation, missing, memory, resolved, noise)
+        return _Contact(meeting, _stretch(clock, residual, conductance, perimeter, mass), residual, spread, innovation, missing, memory, resolved, noise, lambda l=left, r=right, mt=meeting: _compute_stretched_reach(l, r, mt))
 
     def _innovation(self, left, right, meeting):
         """What the displacement of two blocks adds to the motions of all others.
@@ -734,7 +784,7 @@ def coarsen(x, eigenvalues, owner, count, z, contacts):
         links[:, i] = links[i]
         links[j] = links[:, j] = 0.0
 
-    def closed(asked, home, overlap):
+    def closed(asked, home, overlap, reach_arr, total):
         """Those of some blocks that show an interface against all others in the same home."""
         keys, fresh = {}, {}
         for i in asked:
@@ -743,7 +793,14 @@ def coarsen(x, eigenvalues, owner, count, z, contacts):
             if rest and key not in faces:
                 fresh[key] = members[i], rest
         faces.update(zip(fresh, layout.pairs(list(fresh.values())).tolist()) if fresh else ())
-        return [i for i in asked if keys[i] not in faces or _stretch(clock, *faces[keys[i]]) + overlap[i] < 0.0]
+        def _cl_m(i):
+            f = faces[keys[i]]
+            b = _stretch(clock, *f)
+            m0 = max(b + overlap[i], min(b, 0.0) + reach_arr[i])
+            lv = total[i] / volume[i] / (1.0 + f[0]) if total[i] > 0.0 else 0.0
+            ml = math.log(lv * math.pi**2 / 3.0) if lv > 0.0 else -math.inf
+            return float(np.logaddexp(m0, ml))
+        return [i for i in asked if keys[i] not in faces or _cl_m(i) < 0.0]
 
     def shared():
         """The contact that opens most once other blocks conduct as well, if any opens.
@@ -756,25 +813,30 @@ def coarsen(x, eigenvalues, owner, count, z, contacts):
         while True:
             among = _within(links, inside)
             total, forest = among.sum(axis=1), _forest(among, volume)
-            overlap, home, wide = np.full(k, -math.inf), np.full(k, -1), []
+            overlap, reach_arr, home, wide = np.full(k, -math.inf), np.full(k, -math.inf), np.full(k, -1), []
             home[inside] = inside
             for t, (i, j) in enumerate(forest):
                 home[home == home[j]] = home[i]
                 here = contact(forest, t)
                 own = here.overlap()
                 overlap[i], overlap[j] = max(overlap[i], own), max(overlap[j], own)
+                direct = among[i, j]
+                leaving = direct / min(volume[i], volume[j])
+                margin = here.margin(leaving)
+                if here._reach_cache is not None:
+                    reach_arr[i] = max(reach_arr[i], here._reach_cache)
+                    reach_arr[j] = max(reach_arr[j], here._reach_cache)
                 # At best all others form one node between the two.
-                direct, margin = among[i, j], here.margin()
                 a, b = max(0.0, total[i] - direct), max(0.0, total[j] - direct)
-                if a * b > 0.0 and margin + math.log1p(a * b / (a + b) / direct) >= 0.0:
+                if a * b > 0.0 and here.margin(leaving, math.log1p(a * b / (a + b) / direct)) >= 0.0:
                     _native.serial("fissure_bypass", k, among.copy(), i, j, routes)
-                    margin += math.log(max(1.0, float(routes[0]) / direct))
+                    margin = here.margin(leaving, math.log(max(1.0, float(routes[0]) / direct)))
                 if margin >= 0.0:
                     wide.append((margin, -t, i, j, here.meeting))
             if not wide:
                 return None
             first = sorted({i for _, _, *pair, _ in wide for i in pair})
-            out = closed(first, home, overlap) or closed(np.setdiff1d(inside, first).tolist(), home, overlap)
+            out = closed(first, home, overlap, reach_arr, total) or closed(np.setdiff1d(inside, first).tolist(), home, overlap, reach_arr, total)
             if not out:
                 margin, _, i, j, meeting = max(wide, key=lambda t: t[:2])
                 return i, j, meeting, margin
@@ -785,8 +847,9 @@ def coarsen(x, eigenvalues, owner, count, z, contacts):
         forest = _forest(links, volume)
         for t, (i, j) in enumerate(forest):
             here = contact(forest, t)
-            if here.margin() >= 0.0:
-                join(i, j, here.meeting, here.margin())
+            margin = here.margin(links[i, j] / min(volume[i], volume[j]))
+            if margin >= 0.0:
+                join(i, j, here.meeting, margin)
                 break
         else:
             found = shared()

@@ -3,43 +3,43 @@
     "null_iso_gauss_10k": {
       "k_pred": 1,
       "noise_frac": 0.0,
-      "time_s": 0.645,
+      "time_s": 0.44,
       "null_pass": true
     },
     "null_aniso_gauss_10k": {
       "k_pred": 1,
       "noise_frac": 0.0,
-      "time_s": 0.632,
+      "time_s": 0.4,
       "null_pass": true
     },
     "null_student_t_10k": {
       "k_pred": 1,
       "noise_frac": 0.0,
-      "time_s": 0.571,
+      "time_s": 0.51,
       "null_pass": true
     },
     "null_swiss_roll_3d_15k": {
       "k_pred": 1,
       "noise_frac": 0.0,
-      "time_s": 1.413,
+      "time_s": 1.02,
       "null_pass": true
     },
     "null_smooth_traj_10k": {
       "k_pred": 1,
       "noise_frac": 0.0,
-      "time_s": 0.522,
+      "time_s": 0.31,
       "null_pass": true
     },
     "null_uniform_sheet_10k": {
       "k_pred": 1,
       "noise_frac": 0.0,
-      "time_s": 0.541,
+      "time_s": 0.43,
       "null_pass": true
     },
     "rare_extreme_50k": {
       "k_pred": 6,
       "noise_frac": 0.0,
-      "time_s": 1.875,
+      "time_s": 1.37,
       "ari": 0.9867,
       "nmi": 0.973,
       "rare_f1": 0.9815,
@@ -49,15 +49,15 @@
     "multiscale_imbalanced_40k": {
       "k_pred": 26,
       "noise_frac": 0.0,
-      "time_s": 1.915,
+      "time_s": 1.68,
       "ari": 1.0,
-      "nmi": 1,
+      "nmi": 1.0,
       "rare_f1": 1.0
     },
     "hierarchical_tree_30k": {
       "k_pred": 60,
       "noise_frac": 0.0,
-      "time_s": 2.314,
+      "time_s": 2.01,
       "ari": 1.0,
       "nmi": 1.0,
       "leaf_ari": 1.0,
@@ -67,7 +67,7 @@
     "hydra_22k": {
       "k_pred": 30,
       "noise_frac": 0.0,
-      "time_s": 1.45,
+      "time_s": 1.53,
       "ari": 0.645,
       "nmi": 0.8392,
       "rare_f1": 0.5631
@@ -75,7 +75,7 @@
     "immune_33k": {
       "k_pred": 39,
       "noise_frac": 0.0,
-      "time_s": 2.028,
+      "time_s": 1.68,
       "ari": 0.4265,
       "nmi": 0.6928,
       "rare_f1": 0.7273
@@ -83,7 +83,7 @@
     "heart_60k": {
       "k_pred": 37,
       "noise_frac": 0.0,
-      "time_s": 7.665,
+      "time_s": 3.36,
       "ari": 0.2559,
       "nmi": 0.5863,
       "rare_f1": 0.2525
@@ -91,14 +91,14 @@
     "mnist_70k": {
       "k_pred": 10,
       "noise_frac": 0.0,
-      "time_s": 3.489,
+      "time_s": 2.79,
       "ari": 0.9176,
       "nmi": 0.9049
     },
     "fmnist_70k": {
       "k_pred": 9,
       "noise_frac": 0.0,
-      "time_s": 5.26,
+      "time_s": 3.28,
       "ari": 0.4677,
       "nmi": 0.6653
     }
@@ -107,49 +107,49 @@
     "null_iso_gauss_10k": {
       "k_pred": 1,
       "noise_frac": 0.0,
-      "time_s": 0.225,
+      "time_s": 0.4,
       "null_pass": true,
       "gpu_cpu_ari": 1.0
     },
     "null_aniso_gauss_10k": {
       "k_pred": 1,
       "noise_frac": 0.0,
-      "time_s": 0.202,
+      "time_s": 0.37,
       "null_pass": true,
       "gpu_cpu_ari": 1.0
     },
     "null_student_t_10k": {
       "k_pred": 1,
       "noise_frac": 0.0,
-      "time_s": 0.471,
+      "time_s": 0.51,
       "null_pass": true,
       "gpu_cpu_ari": 1.0
     },
     "null_swiss_roll_3d_15k": {
       "k_pred": 1,
       "noise_frac": 0.0,
-      "time_s": 0.499,
+      "time_s": 0.83,
       "null_pass": true,
       "gpu_cpu_ari": 1.0
     },
     "null_smooth_traj_10k": {
       "k_pred": 1,
       "noise_frac": 0.0,
-      "time_s": 0.164,
+      "time_s": 0.29,
       "null_pass": true,
       "gpu_cpu_ari": 1.0
     },
     "null_uniform_sheet_10k": {
       "k_pred": 1,
       "noise_frac": 0.0,
-      "time_s": 0.171,
+      "time_s": 0.44,
       "null_pass": true,
       "gpu_cpu_ari": 1.0
     },
     "rare_extreme_50k": {
       "k_pred": 6,
       "noise_frac": 0.0,
-      "time_s": 1.693,
+      "time_s": 2.0,
       "ari": 0.9867,
       "nmi": 0.973,
       "rare_f1": 0.9815,
@@ -160,16 +160,16 @@
     "multiscale_imbalanced_40k": {
       "k_pred": 26,
       "noise_frac": 0.0,
-      "time_s": 1.5,
+      "time_s": 1.67,
       "ari": 1.0,
-      "nmi": 1,
+      "nmi": 1.0,
       "rare_f1": 1.0,
       "gpu_cpu_ari": 1.0
     },
     "hierarchical_tree_30k": {
       "k_pred": 60,
       "noise_frac": 0.0,
-      "time_s": 1.346,
+      "time_s": 2.22,
       "ari": 1.0,
       "nmi": 1.0,
       "gpu_cpu_ari": 1.0,
@@ -180,7 +180,7 @@
     "hydra_22k": {
       "k_pred": 30,
       "noise_frac": 0.0,
-      "time_s": 0.588,
+      "time_s": 1.22,
       "ari": 0.645,
       "nmi": 0.8392,
       "rare_f1": 0.5631,
@@ -189,7 +189,7 @@
     "immune_33k": {
       "k_pred": 39,
       "noise_frac": 0.0,
-      "time_s": 1.011,
+      "time_s": 1.44,
       "ari": 0.4265,
       "nmi": 0.6928,
       "rare_f1": 0.7273,
@@ -198,7 +198,7 @@
     "heart_60k": {
       "k_pred": 37,
       "noise_frac": 0.0,
-      "time_s": 2.961,
+      "time_s": 3.86,
       "ari": 0.2559,
       "nmi": 0.5863,
       "rare_f1": 0.2525,
@@ -207,7 +207,7 @@
     "mnist_70k": {
       "k_pred": 10,
       "noise_frac": 0.0,
-      "time_s": 3.091,
+      "time_s": 2.92,
       "ari": 0.9176,
       "nmi": 0.9049,
       "gpu_cpu_ari": 1.0
@@ -215,7 +215,7 @@
     "fmnist_70k": {
       "k_pred": 9,
       "noise_frac": 0.0,
-      "time_s": 2.351,
+      "time_s": 2.79,
       "ari": 0.4677,
       "nmi": 0.6653,
       "gpu_cpu_ari": 1.0
@@ -245,34 +245,28 @@
   },
   "online_predict_and_ood": {
     "hydra_22k": {
-      "row_perm_ari": 1.0,
-      "col_perm_ari": 1.0,
-      "ref_mutated": false,
-      "self_predict_agreement": 1.0,
       "n_train": 17392,
-      "n_query_in_dist": 4348,
-      "n_query_ood": 967,
+      "n_test": 4348,
+      "n_ood": 967,
+      "n_clusters": 28,
       "train_ari": 0.5873,
-      "test_in_dist_ari": 0.5776,
-      "test_in_dist_nmi": 0.8164,
-      "ood_novelty_auroc": 0.9635,
-      "predict_time_s": 0.0997,
-      "predict_cells_per_s": 43687
+      "test_ari": 0.5776,
+      "test_nmi": 0.8164,
+      "ood_auroc": 0.9635,
+      "predict_s": 0.0979,
+      "cells_per_s": 44439
     },
     "mnist_70k": {
-      "row_perm_ari": 1.0,
-      "col_perm_ari": 1.0,
-      "ref_mutated": false,
-      "self_predict_agreement": 0.9999,
       "n_train": 44841,
-      "n_query_in_dist": 11211,
-      "n_query_ood": 13948,
+      "n_test": 11211,
+      "n_ood": 13948,
+      "n_clusters": 8,
       "train_ari": 0.9345,
-      "test_in_dist_ari": 0.9532,
-      "test_in_dist_nmi": 0.9394,
-      "ood_novelty_auroc": 0.9491,
-      "predict_time_s": 0.1302,
-      "predict_cells_per_s": 86157
+      "test_ari": 0.9532,
+      "test_nmi": 0.9394,
+      "ood_auroc": 0.9491,
+      "predict_s": 0.1266,
+      "cells_per_s": 88555
     }
   },
   "blind_holdout": {
@@ -284,7 +278,7 @@
         "fissure_gpu": {
           "k_pred": 8,
           "noise_frac": 0.0,
-          "time_s": 0.272,
+          "time_s": 0.08,
           "ari": 0.9382,
           "nmi": 0.9191,
           "rare_f1": 0.9286
@@ -292,7 +286,7 @@
         "fissure_cpu": {
           "k_pred": 8,
           "noise_frac": 0.0,
-          "time_s": 0.051,
+          "time_s": 0.1,
           "ari": 0.9382,
           "nmi": 0.9191,
           "rare_f1": 0.9286,
@@ -372,7 +366,7 @@
         "fissure_gpu": {
           "k_pred": 6,
           "noise_frac": 0.0,
-          "time_s": 0.287,
+          "time_s": 0.1,
           "ari": 0.2314,
           "nmi": 0.5102,
           "rare_f1": 0.0216
@@ -380,7 +374,7 @@
         "fissure_cpu": {
           "k_pred": 6,
           "noise_frac": 0.0,
-          "time_s": 0.061,
+          "time_s": 0.12,
           "ari": 0.2314,
           "nmi": 0.5102,
           "rare_f1": 0.0216,
@@ -460,7 +454,7 @@
         "fissure_gpu": {
           "k_pred": 26,
           "noise_frac": 0.0,
-          "time_s": 0.868,
+          "time_s": 0.67,
           "ari": 0.4347,
           "nmi": 0.7035,
           "rare_f1": 0.4204
@@ -468,7 +462,7 @@
         "fissure_cpu": {
           "k_pred": 26,
           "noise_frac": 0.0,
-          "time_s": 0.316,
+          "time_s": 0.54,
           "ari": 0.4347,
           "nmi": 0.7035,
           "rare_f1": 0.4204,
@@ -548,7 +542,7 @@
         "fissure_gpu": {
           "k_pred": 36,
           "noise_frac": 0.0,
-          "time_s": 3.457,
+          "time_s": 2.09,
           "ari": 0.4836,
           "nmi": 0.7258,
           "rare_f1": 0.8043
@@ -556,7 +550,7 @@
         "fissure_cpu": {
           "k_pred": 36,
           "noise_frac": 0.0,
-          "time_s": 1.173,
+          "time_s": 1.56,
           "ari": 0.4836,
           "nmi": 0.7258,
           "rare_f1": 0.8043,
@@ -635,8 +629,8 @@
       "D": 32,
       "k_pred": 1,
       "null_pass": true,
-      "time_s": 3.77,
-      "peak_vram_gb": 0.15
+      "time_s": 1.88,
+      "peak_vram_gb": 0.31
     },
     "atlas_1M_20cls_rare": {
       "N": 1000000,
@@ -646,9 +640,10 @@
       "ari": 1.0,
       "rare_0.05pct_f1": 1.0,
       "rare_0.05pct_8seeds": "8/8",
-      "time_s": 15.87,
-      "peak_vram_gb": 0.21,
-      "runs_3_bit_identical": true
+      "time_s": 9.65,
+      "peak_vram_gb": 0.25,
+      "runs_3_bit_identical": true,
+      "rare_f1": 1.0
     },
     "atlas_10M_20cls_rare": {
       "N": 10000000,
@@ -657,11 +652,37 @@
       "k_pred": 20,
       "ari": 1.0,
       "rare_0.05pct_f1": 1.0,
-      "time_s": 57.07,
-      "peak_vram_gb": 0.15
+      "time_s": 29.78,
+      "peak_vram_gb": 0.39,
+      "rare_f1": 1.0
+    },
+    "nested_10M_24cls": {
+      "n_cells": 10000000,
+      "n_dims": 32,
+      "n_organs": 20,
+      "n_true_subtypes": 24,
+      "n_clusters": 23,
+      "ari": 0.9838,
+      "macro_f1": 0.961,
+      "rare_005_f1": 0.927,
+      "gpu_s": 41.54,
+      "l4_s": 85.2,
+      "peak_vram_gb": 0.33,
+      "peak_rss_mb": 2393.2,
+      "device": "NVIDIA H100 (80 GB), 3-rep paired"
+    },
+    "atlas_100M_50_stream": {
+      "n_cells": 100000000,
+      "n_dims": 50,
+      "n_clusters": 40,
+      "ari": 1.0,
+      "gpu_s": 602.33,
+      "host_rss_gb": 8.58,
+      "temp_disk_gb_approx": 18.6,
+      "device": "NVIDIA L4 (24 GB), single run, memory-mapped float32"
     }
   },
-  "version": "0.14.0",
+  "version": "0.15.0",
   "adversarial_multiseed": {
     "traj_density_192": "191/192",
     "line_density_48": "48/48",
@@ -687,89 +708,47 @@
     "student_t3_200k_d50": "1/1"
   },
   "subsample_stability_99pct_10x": {
-    "pbmc3k": {
-      "n_draws": 10,
-      "frac": 0.99,
-      "seeds": "1000..1009",
-      "min_ari": 0.9371,
-      "med_ari": 0.9392,
-      "max_ari": 0.9428,
-      "k_min": 8,
-      "k_med": 8,
-      "k_max": 8,
-      "k_collapses": 0
-    },
-    "human_pancreas": {
-      "n_draws": 10,
-      "frac": 0.99,
-      "seeds": "1000..1009",
-      "min_ari": 0.4325,
-      "med_ari": 0.4346,
-      "max_ari": 0.4373,
-      "k_min": 24,
-      "k_med": 26,
-      "k_max": 27,
-      "k_collapses": 0
-    },
     "hydra_22k": {
-      "n_draws": 10,
-      "frac": 0.99,
-      "seeds": "1000..1009",
-      "min_ari": 0.6352,
-      "med_ari": 0.6435,
-      "max_ari": 0.6475,
-      "k_min": 29,
-      "k_med": 30,
-      "k_max": 31,
-      "k_collapses": 0
-    },
-    "heart_60k": {
-      "n_draws": 10,
-      "frac": 0.99,
-      "seeds": "1000..1009",
-      "min_ari": 0.1609,
-      "med_ari": 0.1641,
-      "max_ari": 0.2054,
-      "k_min": 38,
-      "k_med": 38,
-      "k_max": 40,
-      "k_collapses": 0
+      "median_ari": 0.6435,
+      "min_k": 29,
+      "max_k": 30,
+      "n_collapse": 0
     },
     "mnist_70k": {
-      "n_draws": 10,
-      "frac": 0.99,
-      "seeds": "1000..1009",
-      "min_ari": 0.9103,
-      "med_ari": 0.9185,
-      "max_ari": 0.9211,
-      "k_min": 10,
-      "k_med": 10,
-      "k_max": 11,
-      "k_collapses": 0
+      "median_ari": 0.9185,
+      "min_k": 10,
+      "max_k": 11,
+      "n_collapse": 0
     },
-    "human_lung": {
-      "n_draws": 10,
-      "frac": 0.99,
-      "seeds": "1000..1009",
-      "min_ari": 0.4765,
-      "med_ari": 0.4832,
-      "max_ari": 0.4866,
-      "k_min": 33,
-      "k_med": 36,
-      "k_max": 37,
-      "k_collapses": 0
+    "heart_60k": {
+      "median_ari": 0.1641,
+      "min_k": 38,
+      "max_k": 40,
+      "n_collapse": 0
     },
     "immune_33k": {
-      "n_draws": 10,
-      "frac": 0.99,
-      "seeds": "1000..1009",
-      "min_ari": 0.4266,
-      "med_ari": 0.4275,
-      "max_ari": 0.429,
-      "k_min": 38,
-      "k_med": 39,
-      "k_max": 39,
-      "k_collapses": 0
+      "median_ari": 0.4275,
+      "min_k": 38,
+      "max_k": 39,
+      "n_collapse": 0
+    },
+    "human_lung": {
+      "median_ari": 0.4832,
+      "min_k": 33,
+      "max_k": 37,
+      "n_collapse": 0
+    },
+    "human_pancreas": {
+      "median_ari": 0.4346,
+      "min_k": 24,
+      "max_k": 27,
+      "n_collapse": 0
+    },
+    "pbmc3k": {
+      "median_ari": 0.9392,
+      "min_k": 8,
+      "max_k": 8,
+      "n_collapse": 0
     }
   },
   "external_validation": {

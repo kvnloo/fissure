@@ -9,6 +9,7 @@
 // and w / sqrt(s), s = (v_i + v_j) / 2.
 #pragma once
 #include "moving.hpp"
+#include "heat.hpp"
 
 namespace fissure {
 
@@ -107,7 +108,7 @@ struct PairGeometry {
 
 class Pair {
  public:
-  explicit Pair(const Arrangement& g) : g_(g), wide_(g.n), rank_(g.n), side_(static_cast<std::size_t>(g.k), 0) { rank_.fill(-1); }
+  explicit Pair(const Arrangement& g, DeviceSystem* device = nullptr) : device_(device), g_(g), wide_(g.n), rank_(g.n), side_(static_cast<std::size_t>(g.k), 0) { rank_.fill(-1); }
 
   // Everything about one pair happens in one session of one team. Sums run
   // over fixed segments of rows and are added in order by every member, so no
@@ -135,6 +136,7 @@ class Pair {
   PairGeometry measure(int threads) {
     PairGeometry out{};
     lost_ = false;
+    failure_ = nullptr;
     Pool::instance().team(threads, [&](int rank, int size, Barrier& barrier) {
       const auto [begin, end] = share(load_, rank, size);
       const Member me{rank, begin, end, barrier};
@@ -145,6 +147,7 @@ class Pair {
       if (!rank) out = {value, conductance_, perimeter, mass};
     });
     std::fill(side_.begin(), side_.end(), u8{0});
+    if (failure_) std::rethrow_exception(failure_);
     if (lost_) throw std::domain_error("The connected diffusion operator lost positive curvature.");
     return out;
   }
@@ -283,7 +286,16 @@ class Pair {
       for (std::size_t b = 0; b < m; ++b) {
         const bool same = side(a) == side(b);
         const double root = std::sqrt(degree[a] * degree[b]);
-        double v = (a == b) - g[a * m + b] / root - (same ? 1.0 : -1.0) * across[a] * across[b] / (conductance_ * root);
+        double lap = -g[a * m + b] / root;
+        if (a == b) {
+          double off = 0.0;
+          const double* flow = g_.flow.data() + piece_[a] * g_.k;
+          for (i64 k = 0; k < g_.k; ++k) {
+            if (k != piece_[a] && side_[static_cast<std::size_t>(k)]) off += flow[k];
+          }
+          lap = off / degree[a];
+        }
+        double v = lap - (same ? 1.0 : -1.0) * across[a] * across[b] / (conductance_ * root);
         // Fill the null directions with ones so that G has an inverse.
         if (same) v += root / heat_[side(a)];
         g[a * m + b] = v;
@@ -380,7 +392,22 @@ class Pair {
     advance(0.0, {0.0, 0.0});
 
     double value = 0.0;
-    while (rr > tolerance) {
+    const bool on_device = rr > tolerance && device_ && device_->fits(pieces_, static_cast<i64>(segment_.size()), load_.back());
+    if (on_device) {
+      if (!me.rank) {
+        try {
+          answer_ = device_->solve(n_, pieces_, segment_, conductance_, tolerance, null_column, heat, rho,
+                                   coarse_, root, inverse, column, p, r, wide, x);
+        } catch (...) {
+          failure_ = std::current_exception();
+          lost_ = true;
+        }
+      }
+      me.barrier.wait();
+      if (lost_) return 0.0;
+      value = answer_;
+    }
+    while (!on_device && rr > tolerance) {
       each(me, [&](const Segment& e, i64 q) {
         for (i64 i = e.lo; i < e.hi; ++i) {
           const i64 at = g_.ptr[e.base + i];
@@ -554,6 +581,9 @@ class Pair {
   i32& site_of(i64 rank) { return order_[static_cast<std::size_t>(rank)].second; }
 
   static constexpr i64 kSpan = 256;
+  DeviceSystem* device_;
+  std::exception_ptr failure_;
+  double answer_ = 0.0;
   const Arrangement& g_;
   Buffer<double> wide_;  // the only vectors indexed by site
   Buffer<i32> rank_;
@@ -575,7 +605,17 @@ class Pair {
 // The arranged graph and the scratch of every thread that works on it.
 class Solver {
  public:
-  Solver(const Csr& g, const double* v, const i32* label, i64 k, int threads) : graph_(g, v, label, k, threads) {}
+  Solver(const Csr& g, const double* v, const i32* label, i64 k, int threads, bool device = false) : graph_(g, v, label, k, threads) {
+    if (device) {
+      if (Gpu* gpu = Gpu::get()) {
+        try {
+          device_ = std::make_unique<DeviceSystem>(*gpu, graph_);
+        } catch (const std::bad_alloc&) {
+          // Another use of the device can leave too little room for the graph.
+        }
+      }
+    }
+  }
 
   // Pair q has the blocks start[2q] to start[2q + 1] on its left, those up to
   // start[2q + 2] on its right.
@@ -605,7 +645,7 @@ class Solver {
     }
     deal(work, kPerThread, threads, [&](i64 q, int slot, int team) {
       auto& pair = pair_[static_cast<std::size_t>(slot)];
-      if (!pair) pair = std::make_unique<Pair>(graph_);
+      if (!pair) pair = std::make_unique<Pair>(graph_, device_.get());
       const PairGeometry r = solve(*pair, q, team);
       const double values[4] = {r.residual, r.conductance, r.perimeter, r.mass};
       std::copy(values, values + 4, out + 4 * q);
@@ -613,6 +653,7 @@ class Solver {
   }
 
   Arrangement graph_;
+  std::unique_ptr<DeviceSystem> device_;
   std::vector<std::unique_ptr<Pair>> pair_;
 };
 

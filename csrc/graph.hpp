@@ -441,7 +441,10 @@ struct Contacts {
 namespace detail {
 
 inline double kernel(double excess, double scale) {
-  if (scale > 0.0) return std::exp(-0.5 * (excess / scale));
+  if (scale > 0.0) {
+    const double v = std::exp(-0.5 * (excess / scale));
+    return v >= std::numeric_limits<double>::epsilon() ? v : 0.0;
+  }
   return excess == 0.0 ? 1.0 : 0.0;
 }
 
@@ -779,6 +782,7 @@ inline void build_contacts(const Source& sites, const double* spread, const u16*
         const double de = e < 0 ? 0.0 : overlap[e], df = f < 0 ? 0.0 : overlap[f];
         double w = (e < 0 ? 0.0 : k[e] * pe) + (f < 0 ? 0.0 : k[f] * pf);
         w += std::min(pe, pf) * std::max(de, df) + std::max(0.0, pe - pf) * de + std::max(0.0, pf - pe) * df;
+        if (w < std::numeric_limits<double>::epsilon()) w = 0.0;
         g.w[p] = w;
         g.w[detail::locate(g.col.data(), g.ptr[j], g.ptr[j + 1], static_cast<u16>(i))] = w;
         if (w == 0.0) empty.store(true, std::memory_order_relaxed);

@@ -92,7 +92,7 @@ struct Driver {
 // The first device of the machine, opened once. Searches take turns on it.
 class Gpu : public detail::Driver {
  public:
-  enum Kernel { kProducts, kCandidates, kClosest, kDecide, kKernels };
+  enum Kernel { kProducts, kCandidates, kClosest, kDecide, kPackRows, kProjectLine, kSelectLine, kHeatGather, kHeatApply, kHeatStep, kHeatResidual, kHeatCorrect, kHeatAdvance, kKernels };
 
   // Null when there is no usable device, and in a child of the process that opened it.
   static Gpu* get() {
@@ -124,7 +124,7 @@ class Gpu : public detail::Driver {
 #endif
     int device_id = 0;
     void* module = nullptr;
-    static const char* const names[kKernels] = {"products", "candidates", "closest", "decide"};
+    static const char* const names[kKernels] = {"products", "candidates", "closest", "decide", "pack_rows", "project_line", "select_line", "heat_gather", "heat_apply", "heat_step", "heat_residual", "heat_correct", "heat_advance"};
     ready_ = open() && !init(0) && !device(&device_id, 0) && !retain(&context_, device_id) && !current(context_) &&
              !load(&module, detail::kKernels, 0, nullptr, nullptr);
     for (int k = 0; k < kKernels && ready_; ++k) ready_ = !function(&kernel_[k], module, names[k]);
@@ -489,8 +489,8 @@ class NearestRemote {
 // The k nearest references of every query: on the device if one is asked for
 // and the work is worth it. The answer is the same.
 template <class Sink>
-void nearest(const Source& ref, const Source& query, const Ranking* want, int wants, int threads, Sink&& sink) {
-  if (ref.device && gpu_pays(static_cast<double>(ref.n) * static_cast<double>(query.n) * static_cast<double>(ref.d))) {
+void nearest(const Source& ref, const Source& query, const Ranking* want, int wants, int threads, Sink&& sink, bool grouped = false) {
+  if (ref.device && (grouped || gpu_pays(static_cast<double>(ref.n) * static_cast<double>(query.n) * static_cast<double>(ref.d)))) {
     Gpu* gpu = Gpu::get();
     if (gpu) {
       try {

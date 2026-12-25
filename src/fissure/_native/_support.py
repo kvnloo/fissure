@@ -40,8 +40,14 @@ class Rows:
             raise ValueError("Expected a real-valued matrix.")
         self.source = source = _native.Source(raw, index, device=device)
         self.shape = n, d = source.n, source.d
+        self.store = None
+        if index is None and _native.RowStore.mapped(raw):
+            try:
+                self.store = _native.RowStore(source)
+            except (OSError, MemoryError, RuntimeError):
+                self.store = None
         low, high, finite = np.empty(d), np.empty(d), np.zeros(1, np.int32)
-        _native.call("fissure_extent", source.ref, low, high, finite)
+        self._row_kernel("extent", source.ref, low, high, finite)
         if not finite[0]:
             raise ValueError("X contains NaN or infinite values.")
         self._varying = np.flatnonzero(low < high)
@@ -49,15 +55,30 @@ class Rows:
         unit = float(np.maximum(origin - low, high - origin).max()) or 1.0
         source.relocate(origin, unit, np.zeros(d))
         digits = np.empty((d, 4), np.int64)
-        _native.call("fissure_totals", source.ref, digits)
+        self._row_kernel("totals", source.ref, digits)
         source.relocate(origin, unit, _exact_mean(digits, n))
         self.order = np.empty(n, np.uint32)
         repeated = np.empty(n, np.uint8)
-        _native.call("fissure_order", source.ref, self.order, repeated)
+        self._row_kernel("order", source.ref, self.order, repeated)
+        if self.store is not None:
+            try:
+                self._row_kernel("arrange", source.ref, self.order)
+            except (OSError, MemoryError, RuntimeError):
+                self.store.close()
+                self.store = None
         self.starts = np.flatnonzero(repeated == 0) if repeated.any() else None
         self.measure = _native.Measure(source, self.order)
         self.dimension = d
         self._held = {}
+        self.projection = None
+
+    def _row_kernel(self, name, *args):
+        op = _native.count if name == "span" else _native.call
+        if self.store is None:
+            return op("fissure_" + name, *args)
+        if name == "landmarks":
+            args = (*args, self.starts)
+        return op("fissure_paged_" + name, *args, self.store.handle)
 
     def __len__(self):
         return self.shape[0]
@@ -74,7 +95,7 @@ class Rows:
             return np.empty(0)
         room = min(n, d)
         values, axes = np.empty(room), np.empty(d * room)
-        rank = _native.count("fissure_span", source.ref, self.order, n, values, axes)
+        rank = self._row_kernel("span", source.ref, self.order, n, values, axes)
         if rank < d:
             # Go on in the directions that vary. Their table is kept when it is
             # small beside the rows themselves; otherwise rows are turned as read.
@@ -109,6 +130,8 @@ class Rows:
             scatter[b] = np.empty((d, d))
         item, mean, radial, trace = np.empty(len(self), np.uint32), np.empty((k, d)), np.empty((k, d)), np.empty(k)
         self._call("fissure_moments", self.order, owner, labels, k, item, mean, radial, trace, _native.pointers(scatter))
+        if self.source._c.device:
+            self.projection = _native.Projection(self.measure, item, count)
         rows = np.split(item, np.cumsum(count)[:-1])
         blocks = [Block(self, rows[b], mean[b], float(trace[b]), radial[b], (b,)) for b in range(k)]
         self._held = {id(blocks[b]): (blocks[b], scatter[b]) for b in dense}
@@ -160,7 +183,11 @@ class Rows:
         out = np.empty(6)
         a, b = self._blocks((left, right))
         room = sum(max(0.0, v) for v in along) + np.finfo(float).eps * self.dimension * (left.trace + right.trace)
-        self._call("fissure_line", byref(a), byref(b), axis, room, out)
+        if self.projection is not None and self.projection.handle:
+            members = np.asarray(left.members + right.members, dtype=np.int32)
+            self._call("fissure_cached_line", byref(a), byref(b), axis, room, out, self.projection.handle, members, len(members))
+        else:
+            self._call("fissure_line", byref(a), byref(b), axis, room, out)
         return (int(out[0]), *out[1:4].tolist()), out[4:].tolist()
 
     def whitened(self, owner, labels, mean, metric):
@@ -195,7 +222,7 @@ class Rows:
 class Block:
     """Rows of the measure about their mean, with their third radial moment."""
 
-    __slots__ = ("source", "rows", "count", "mean", "trace", "radial", "members", "square")
+    __slots__ = ("source", "rows", "count", "mean", "trace", "radial", "members", "square", "longest")
 
     def __init__(self, source, rows, mean, trace, radial, members):
         self.source, self.rows, self.count, self.mean = source, rows, len(rows), mean
@@ -204,7 +231,8 @@ class Block:
         # A weighted contrast of these rows of the proposal table has exactly
         # the mean displacement of this block relative to another one.
         self.members = members
-        self.square = None  # squared norm of the scatter matrix, measured when first needed
+        self.square = None
+        self.longest = None  # squared norm of the scatter matrix, measured when first needed
 
     def forms(self, vectors):
         """Quadratic form of the scatter matrix for every vector."""
@@ -233,14 +261,14 @@ def quadrature(x):
         return source.select(x.order[starts]), owner, mass, None
     first = x.order if starts is None else x.order[starts]
     chosen = np.empty(CAPACITY, np.int64)
-    _native.call("fissure_landmarks", source.ref, first, atoms, math.isqrt(CAPACITY), CAPACITY, chosen)
+    x._row_kernel("landmarks", source.ref, first, atoms, math.isqrt(CAPACITY), CAPACITY, chosen)
     # Cells of one row stay where they are; the means of the others go to a table.
     # Matrices of other types or layouts are replaced by the table altogether.
     raw = source.raw
     whole = not (isinstance(raw, np.ndarray) and raw.dtype in (np.float32, np.float64) and raw.dtype.isnative and raw.flags.aligned)
     table = np.empty((CAPACITY, d))
     place, mass, spread = np.empty(CAPACITY, np.uint32), np.empty(CAPACITY, np.int64), np.empty(CAPACITY)
-    _native.call("fissure_quadrature", source.ref, x.order, starts, atoms, n, chosen, CAPACITY, whole, table, place, mass,
+    x._row_kernel("quadrature", source.ref, x.order, starts, atoms, n, chosen, CAPACITY, whole, table, place, mass,
                  spread, owner)
     if whole:
         place, raw = place - np.uint32(_native.OWN), table

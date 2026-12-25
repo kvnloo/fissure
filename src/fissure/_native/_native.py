@@ -6,6 +6,9 @@ import ctypes
 import functools
 import math
 import os
+import sys
+import mmap
+import tempfile
 from ctypes import POINTER, byref, c_double, c_int, c_int32, c_int64, c_void_p
 from pathlib import Path
 
@@ -194,6 +197,7 @@ class Source:
         return self.n
 
     def __reduce__(self):
+        self = self.compact()
         rows = self.raw
         if self.table is not None:
             own = self.index >= OWN
@@ -203,16 +207,37 @@ class Source:
             rows = rows[self.index]
         return Source, (rows, None, self.origin, self.unit, self.mean)
 
+    def compact(self):
+        """Gather scattered sites in file order, preserving mixed-precision storage.
+
+        This is a temporary view for one calculation. The model still holds
+        original row ids, which are always read again for its mutation check.
+        """
+        if self.index is None or not RowStore.mapped(self.raw):
+            return self
+        take = self.index < OWN
+        index = self.index.copy()
+        count = int(np.count_nonzero(take))
+        # A row of zeros, when there are no borrowed sites, is only the
+        # placeholder for owned positions during serialization.
+        packed = np.zeros((max(1, count), self.d), dtype=self.raw.dtype)
+        if count:
+            serial("fissure_gather_sites", Source(self.raw).ref, self.index[take], count, packed)
+            index[take] = np.arange(count, dtype=np.uint32)
+        return Source(packed, index, self.origin, self.unit, self.mean, self.table, self._c.device)
+
     def digest(self):
         """A number that changes when any value of the rows does."""
         out = np.empty(1, np.uint64)
-        call("fissure_digest", self.ref, out)
+        sites = self.compact()
+        call("fissure_digest", sites.ref, out)
         return int(out[0])
 
     def load(self):
         """All rows, normalized, as a new array."""
         out = np.empty((self.n, self.d))
-        call("fissure_load", self.ref, out)
+        sites = self.compact()
+        call("fissure_load", sites.ref, out)
         return out
 
     @property
@@ -291,6 +316,60 @@ def count(name, *args):
     return found
 
 
+class RowStore:
+    """Temporary page-order permutation of an immutable contiguous file."""
+
+    @staticmethod
+    def mapped(raw):
+        # Do not even advise the OS to drop a page unless the *mapping* is
+        # read-only. A read-only ndarray view can still have a dirty parent.
+        if not (sys.platform == "linux" and isinstance(raw, np.ndarray) and raw.flags.c_contiguous
+                and raw.flags.aligned and not raw.flags.writeable and raw.dtype in (np.float32, np.float64)
+                and raw.strides == (raw.shape[1] * raw.itemsize, raw.itemsize)):
+            return False
+        base = raw
+        while isinstance(base, np.ndarray):
+            base = base.base
+        return isinstance(base, mmap.mmap) and memoryview(base).readonly
+
+    def __init__(self, source):
+        self.file = tempfile.TemporaryFile()
+        make = _lib.fissure_pages
+        make.restype = c_void_p
+        self.handle = c_void_p(make(source.ref, c_int64(self.file.fileno())))
+        if not self.handle:
+            self.file.close()
+            raise MemoryError("Could not open the canonical row store.")
+
+    def close(self):
+        if getattr(self, "handle", None):
+            _lib.fissure_pages_free.restype = None
+            _lib.fissure_pages_free(self.handle)
+            self.handle = None
+            self.file.close()
+
+    def __del__(self):
+        self.close()
+
+
+class Projection:
+    """The rows of a fit held for its repeated projections, if they fit."""
+
+    def __init__(self, measure, item, count):
+        make = _lib.fissure_projection
+        make.restype = c_void_p
+        self.handle = c_void_p(make(byref(measure), _at(item), _at(np.ascontiguousarray(count, np.int64)),
+                                    c_int64(len(count)), c_int(threads())))
+
+    def close(self):
+        handle, self.handle = getattr(self, "handle", None), None
+        if handle:
+            _lib.fissure_projection_free(handle)
+
+    def __del__(self):
+        self.close()
+
+
 class Upright:
     """A right factor packed once for many products."""
 
@@ -331,6 +410,7 @@ class Contacts:
     """The reversible contact measure, owned by the kernels and viewed as arrays."""
 
     def __init__(self, sites, spread, count, idx, columns, width, population, inverse, state):
+        self.device = bool(sites._c.device)
         make = _lib.fissure_contacts
         make.restype = c_void_p
         n = len(sites)
@@ -394,7 +474,7 @@ class Arrangement:
     """Contacts of labelled sites, arranged for solving pairs of label sets."""
 
     def __init__(self, contacts, labels):
-        make = _lib.fissure_arrange
+        make = _lib.fissure_arrange_device if getattr(contacts, "device", False) else _lib.fissure_arrange
         make.restype = c_void_p
         self._handle = make(c_int64(contacts.n), _at(contacts.ptr), _at(contacts.col), _at(contacts.w), _at(contacts.v),
                             _at(labels), c_int64(int(labels.max()) + 1), c_int(threads()))

@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.15.0] - 2026-12-24
+
+### Added
+- **Strip-unit leaving & lazy debiased longest-axis reach (`src/fissure/_native/_stats.py`, `src/fissure/_stats.py`, `csrc/blocks.hpp`):** Replaced the single-step leaving bar with the uniform-strip mixing-time ratio (`π²/3` steps) across the parallel-conductor mouth plus a lazy debiased longest-axis reach check in both native and Python fallback engines. Cuts sparse `k-of-n` false splits `7.0×` (`35 -> 5` of `432`), published multi-column one-hot false splits `1.80×` (`74 -> 41` of `144`), and published CD14 Poisson depth nulls to `0/30` across unscaled log1p, scaled log1p, and raw counts (binary `29 -> 11` of `30`; 10k-cell Pearson residuals stay `0/60`).
+- **Out-of-core memory-mapped streaming & resident GPU acceleration (`csrc/pages.hpp`, `csrc/cover.hpp`, `csrc/projection.hpp`, `csrc/heat.hpp`, `gpu/kernels.cu`):** Compact page-order streaming fits `100M × 50` (`40` classes) on a single L4 GPU in `602.3 s` at `8.58 GiB` peak host RSS (`ARI = 1.000`, single run; writes a temporary page-order copy of ~1× table size in `TMPDIR` and falls back automatically to direct reads if temp disk space is unavailable). On identical `20M × 50` mapped float32 inputs (single run per version), peak host RSS drops `5.54 -> 1.88 GiB` (`2.95×`, `189.8 -> 149.3 s` at spread 18) and `5.52 -> 1.90 GiB` (`2.91×`, `190.4 -> 202.0 s` at spread 3.5). Resident GPU projection and 8-lane GPU diffusion speed up paired L4/H100 atlases up to `2.59×` (`packer 24.8 -> 9.55 s`, `heart 6.99 -> 3.36 s`, `H100 10M 34.0 -> 29.8 s`, median `1.06×` L4 / `1.09×` H100 / `1.01×` CPU).
+- **Sub-epsilon distant-island stability fix (`csrc/graph.hpp`, `csrc/pair.hpp`, `src/fissure/_graph.py`):** Drops kernel and affinity weights below float64 machine epsilon (`1 + w == 1`) and eliminates `1 - 1` diagonal cancellation in the coarse preconditioner, curing rare `ArithmeticError` positive-curvature crashes on real matrices with isolated subpopulations (`CPU == CUDA == Python fallback`).
+- **Mutant-verified native unit tests (`tests/test_native.py`):** Added behavioral tests proven to fail when `lack`, strip-unit pair leaving, strip-unit mouth leaving, home-face bypass, or the sub-epsilon kernel floor is disabled, plus a read-only `mmap`-vs-RAM parity and low-disk (`RLIMIT_FSIZE`) fallback test.
+
+### Changed & Disclosed Trades
+- **Open benchmark accuracy:** Across the 17 single-cell benchmarks, mean ARI (`0.7536 -> 0.7539`), NMI (`0.7940 -> 0.7944`), and macro-F1 (`0.7691 -> 0.7694`) rise while rare F1 stays `0.4268` (14 of 17 unchanged; `duo_kumar` and `davie2018` improve; `mixology_sc_dropseq` ARI moves `0.7556 -> 0.7539`). All 9 main README atlases match `v0.14.0` (`mean ARI 0.5334`), and the 105-trial open null battery stays `1/105`.
+- **Small synthetic power trades:** Stricter strip-unit leaving moves 9D crossing cones `771 -> 764 / 1,000`, `smalln_fresh_pca` 150-cell ARI `0.4984 -> 0.4904` and 300-cell ARI `0.7228 -> 0.7069` (`600/1200/2500` unchanged or slightly higher), and `scaled_copy_24` `9 -> 8 / 24`.
+- **Minor wall-time & VRAM trades:** Modest CPU wall increases on `davie_57k` (`9.4 -> 11.2 s`), `packer_89k` (`11.6 -> 12.5 s`), and `hydra_22k` (`0.71 -> 1.22 s` CPU, `1.17 -> 1.53 s` L4); `1,152D` Gaussian moves `17.3 -> 19.0 s` L4 / `27.3 -> 29.4 s` CPU; resident GPU projection lifts `1M–10M` VRAM above context from `0.15 GB` to `0.31–0.44 GB`.
+- **Sensitive dimensionless factors (`7` open):** Six prior factors plus the newly derived `π²/3` strip-unit factor are confirmed sensitive under `0.5×/2×` perturbations (`0.5×`: `k-of-n` false splits rise `5 -> 32 / 432`; `2×`: 9D cones collapse `237 -> 1 / 300` and rare 20-in-10k drops `37 -> 26 / 40`).
+
 ## [0.14.0] - 2026-12-24
 
 ### Added

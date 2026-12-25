@@ -159,6 +159,7 @@ def _shared_shell_union(ip, ids, H_val, K_val, P_val, is_bnd, sizes, ic, bc):
     P_pos.eliminate_zeros()
     P_neg = P_pos.T.tocsr()
     w = (H + Ht + P_min.multiply(D_max) + P_pos.multiply(D) + P_neg.multiply(Dt)).tocsr()
+    w.data[w.data < np.finfo(float).eps] = 0.0
     w.eliminate_zeros()
     w.sort_indices()
     return w
@@ -184,6 +185,8 @@ def _shell_weights(ip, d2_vals, is_bnd, d0, scale, tol, sizes, ic, bc):
                 ex = 0.0
             if sc > 0.0:
                 kv = math.exp(-0.5 * ex / sc)
+                if kv < 2.220446049250313e-16:
+                    kv = 0.0
             else:
                 kv = 1.0 if ex == 0.0 else 0.0
             pr = pb if is_bnd[p] else 1.0
@@ -299,12 +302,14 @@ def _build_graph(x, count, idx, dist, width, population, inverse, state, frozen,
         scale = np.minimum(middle, cap)[:, None]
         ratio = np.divide(excess, scale, out=np.where(excess == 0.0, 0.0, np.inf), where=scale > 0)
         kernel = np.exp(-0.5 * ratio)
+        kernel[kernel < np.finfo(float).eps] = 0.0
         inactive = np.arange(k)[None, :] >= sizes[:, None]
         kernel[inactive] = 0.0
         shared = _shared(idx, kernel)
         shared[inactive] = 0.0
         directed = sp.csr_matrix((shared.ravel(), idx.ravel(), np.arange(n + 1) * k), shape=(n, n))
         w = directed.maximum(directed.T).tocsr()
+        w.data[w.data < np.finfo(float).eps] = 0.0
         w.eliminate_zeros()
         w.sort_indices()
     v, clock = _jumps(x, w.indptr, w.indices, w.data, count)

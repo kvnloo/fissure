@@ -170,3 +170,294 @@ extern "C" __global__ void decide(const Closest* part, int parts, int queries, c
   for (int p = 1; p < parts; ++p) c.meet(part[(long)q * parts + p]);
   id[q] = c.id | (c.second >= least(c.first, margin[q]) ? 0x80000000u : 0u);
 }
+
+// Rows grouped by proposal, packed once. An assignment or a merge never
+// moves rows on the device: it only concatenates their group ranges.
+extern "C" __global__ void pack_rows(const double* rows, long offset, long count, long features, long stride, double* matrix) {
+  __shared__ double tile[32][33];
+  const int x = threadIdx.x % 32, y = threadIdx.x / 32;
+  const long base = 32L * blockIdx.x, start = 32L * blockIdx.y;
+  for (int q = y; q < 32; q += 8) {
+    if (base + q < count && start + x < features) tile[q][x] = rows[(base + q) * features + start + x];
+  }
+  __syncthreads();
+  for (int q = y; q < 32; q += 8) {
+    if (base + x < count && start + q < features) matrix[(start + q) * stride + offset + base + x] = tile[x][q];
+  }
+}
+
+// The CPU dot product: eight independent accumulators, a fixed tree, then
+// the tail. Subtractions, products and additions are individually rounded.
+static __device__ __forceinline__ double line_at(const double* data, long stride, long d, const double* center, const double* axis) {
+  double sums[8] = {};
+  long h = 0;
+  for (; h + 8 <= d; h += 8) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const double x = __dsub_rn(data[(h+j)*stride],center[h+j]);
+      sums[j] = __dadd_rn(sums[j], __dmul_rn(x,axis[h+j]));
+    }
+  }
+  double s = ((sums[0] + sums[4]) + (sums[2] + sums[6])) + ((sums[1] + sums[5]) + (sums[3] + sums[7]));
+  for (; h < d; ++h) s = __dadd_rn(s,__dmul_rn(__dsub_rn(data[h*stride],center[h]),axis[h]));
+  return s;
+}
+
+using U64 = unsigned long long;
+// The same logarithmic bin index as detail::rung. The bin count is twice
+// half. Buffer entries hold unsigned count, two's-complement sum and a
+// 128-bit square sum, low word first. Integers commute, including the carry.
+static __device__ __forceinline__ int index_of(long long q, int fine, int half) {
+  const U64 m = (U64)(q < 0 ? -q : q);
+  const int shift = max(0, 63-fine-__clzll(m|1ull));
+  const int at = (shift << fine) + (int)(m >> shift);
+  return q < 0 ? half - at : half + at;
+}
+
+// One block per piece of 256 rows in the original order of either side.
+// The table of pairs (end, displacement) maps each piece to packed rows.
+extern "C" __global__ void project_line(const double* data, long stride, long d, long a, long b,
+    double left, double right, double units, const double* v, const long* list, int ranges,
+    int fine, int half, long long* fixed, U64* bins, double* totals) {
+  const int lane = threadIdx.x;
+  const long pieces = (a + 255)/256;
+  const bool second = blockIdx.x >= pieces;
+  const long first = 256*((long)blockIdx.x - (second ? pieces : 0));
+  const long size = second ? b : a;
+  const long i = first + lane + (second ? a : 0);
+  __shared__ double cube[256];
+  if (first + lane < size) {
+    int lo = 0, hi = ranges;
+    while (lo < hi) {
+      const int m = lo + (hi-lo)/2;
+      if (i < list[2*m]) hi = m;
+      else lo = m + 1;
+    }
+    const double u = line_at(data + (i + list[2*lo+1]),stride,d,v + (second ? 2*d : d),v);
+    cube[lane] = __dmul_rn(__dmul_rn(u,u),u);
+    const double y = __dmul_rn(__dadd_rn(u,second ? right : left),units);
+    const long long q = __double2ll_rn(fmax(-double(1ULL << 61),fmin(y,double(1ULL << 61))));
+    fixed[i] = q;
+    U64* cell = bins + 4 * index_of(q,fine,half);
+    const U64 t = (U64)(q < 0 ? -q : q), low = t * t, high = __umul64hi(t,t);
+    atomicAdd(cell, 1ULL);
+    atomicAdd(cell + 1, (U64)q);
+    const U64 before = atomicAdd(cell + 2, low);
+    atomicAdd(cell + 3, high + (before + low < before));
+  }
+  __syncthreads();
+  if (!lane) {
+    double sum = 0.0;
+    for (int j = 0; j < 256 && first + j < size; ++j) sum = __dadd_rn(sum,cube[j]);
+    totals[blockIdx.x] = sum;
+  }
+}
+
+extern "C" __global__ void select_line(const long long* fixed, long count, int fine, int half,
+                                         const unsigned char* open, u32* found, U64* key) {
+  const long i = 256L * blockIdx.x + threadIdx.x;
+  if (i < count) {
+    const long long q = fixed[i];
+    if (open[index_of(q,fine,half)]) key[atomicAdd(found,1u)] = (U64)q ^ (1ull << 63);
+  }
+}
+
+// Conjugate gradients in the original scaled coordinates. Every reduction
+// has a specified order: eight lanes inside a segment, ordered rows at its
+// tail, then the segments of each side, and finally the original pieces.
+namespace heat {
+struct Equation {
+  int rows, parts, sections, split;
+  const long* ptr;
+  const unsigned short* col;
+  const double* energy;
+  const int4* range;  // lo, hi, graph offset, 2*piece + side
+  const int* begin;  // first segment of each piece
+  const double* coarse;
+  double *root, *inverse, *column, *p, *r, *wide, *x, *s, *sum, *step;
+};
+// The recurrence state is small enough to keep in one cache line per phase.
+enum Field { kDone, kValue, kScale, kTolerance, kNullLeft, kNullRight, kHeatLeft, kHeatRight,
+             kRho, kJump, kStep, kLeakLeft, kLeakRight, kKeep, kDriftLeft, kDriftRight, kLift };
+static __device__ __forceinline__ double reduce8(const double* lane) {
+  return ((lane[0]+lane[4])+(lane[2]+lane[6]))+((lane[1]+lane[5])+(lane[3]+lane[7]));
+}
+static __device__ __forceinline__ double product(double a,double b) { return __dmul_rn(a,b); }
+static __device__ __forceinline__ double total(const double* a,int n) {
+  double v = 0.0;
+  for (int i=0; i<n; ++i) v = __dadd_rn(v,a[i]);
+  return v;
+}
+// All terms have already been multiplied with round-to-nearest.
+template<int N>
+static __device__ __forceinline__ void terms(const Equation& q, int n, double a, double b, double c) {
+  const int t = threadIdx.x;
+  __shared__ double part[N][256];
+  part[0][t] = a;
+  part[1][t] = b;
+  if (N == 3) part[2][t] = c;
+  __syncthreads();
+  double z = 0.0;
+  const int col = t/8, lane = t%8;
+  const int end = n/8*8;
+  if (col < N) {
+    for (int j=lane; j<end; j+=8) z = __dadd_rn(z,part[col][j]);
+  }
+  __syncthreads();
+  // A tail shorter than eight must remain untouched.
+  if (col < N && end) part[col][lane] = z;
+  __syncthreads();
+  if (t < N) {
+    double s = end ? reduce8(part[t]) : 0.0;
+    for (int j=end; j<n; ++j) s = __dadd_rn(s,part[t][j]);
+    q.sum[t*q.sections+blockIdx.x] = s;
+  }
+}
+static __device__ __forceinline__ double contact(const Equation& q,int i) {
+  const long end = q.ptr[i+1];
+  double acc[8] = {};
+  long p = q.ptr[i];
+  for (; p+8<=end; p+=8) {
+#pragma unroll
+    for (int j=0; j<8; ++j) acc[j] = __dadd_rn(acc[j], product(q.energy[p+j],q.wide[q.col[p+j]]));
+  }
+  double s = reduce8(acc);
+  for (; p<end; ++p) s = __dadd_rn(s,product(q.energy[p],q.wide[q.col[p]]));
+  return s;
+}
+}  // namespace heat
+
+extern "C" __global__ void heat_apply(heat::Equation q) {
+  using namespace heat;
+  if (q.step[kDone]) return;
+  const int4 a = q.range[blockIdx.x];
+  const int i = a.x + threadIdx.x;
+  double u=0.0,v=0.0,w=0.0;
+  if (i<a.y) {
+    const double s=q.s[i];
+    u = product(q.column[i],q.p[i]); v = product(q.p[i],s); w = product(q.root[i],s);
+  }
+  terms<3>(q,a.y-a.x,u,v,w);
+}
+
+extern "C" __global__ void heat_step(heat::Equation q) {
+  using namespace heat;
+  if (q.step[kDone]) return;
+  __shared__ double sums[3*512], full[4];
+  const int t = threadIdx.x, s = q.sections;
+  for (int j=t; j<3*s; j+=256) sums[j] = q.sum[j];
+  __syncthreads();
+  if (t < 4) {
+    const int first = t < 3 ? t*s : 2*s+q.split;
+    const int count = t < 2 ? s : (t == 2 ? q.split : s-q.split);
+    full[t] = total(sums+first,count);
+  }
+  __syncthreads();
+  double* st=q.step;
+  const double along=full[0], curvature = full[1] - product(along,along);
+  if (!(curvature>0.0)) {
+    if (!t) st[kDone] = -1.0;
+    return;
+  }
+  if (t<2) st[kLeakLeft+t] = __ddiv_rn(full[2+t]-product(along,st[kNullLeft+t]),st[kHeatLeft+t]);
+  if (!t) {
+    const double step = __ddiv_rn(st[kRho],curvature);
+    st[kValue] = __dadd_rn(st[kValue],product(product(st[kScale],step),st[kRho]));
+    st[kJump]=along; st[kStep]=step;
+  }
+}
+
+extern "C" __global__ void heat_residual(heat::Equation q) {
+  using namespace heat;
+  const double* st=q.step;
+  if (st[kDone]) return;
+  const int4 a=q.range[blockIdx.x];
+  const int i=a.x+threadIdx.x;
+  double u=0.0,v=0.0;
+  if (i<a.y) {
+    q.x[i] = __dadd_rn(q.x[i],product(st[kStep],q.p[i]));
+    const double s=q.s[i]-product(q.column[i],st[kJump])-product(q.root[i],st[kLeakLeft+(a.w&1)]);
+    const double r=q.r[i]-product(st[kStep],s);
+    q.r[i]=r; u=product(r,r); v=product(q.root[i],r);
+  }
+  terms<2>(q,a.y-a.x,u,v,0.0);
+}
+
+// One correction on the coarse proposal space, in its original order. The
+// matrix is packed by column, so a warp reads neighbouring coefficients.
+extern "C" __global__ void heat_correct(heat::Equation q) {
+  using namespace heat;
+  double* st=q.step;
+  if (st[kDone]) return;
+  __shared__ double sum[2*512], inner[256], work[256], full[3];
+  const int t=threadIdx.x, s=q.sections, m=q.parts;
+  for (int j=t; j<2*s; j+=256) sum[j]=q.sum[j];
+  __syncthreads();
+  if (t<3) {
+    const int first=t<2?t*s:s+q.split;
+    const int count=t==0?s:(t==1?q.split:s-q.split);
+    full[t]=total(sum+first,count);
+  }
+  if (t<m) inner[t]=total(sum+s+q.begin[t],q.begin[t+1]-q.begin[t]);
+  __syncthreads();
+  if (t<m) {
+    double acc[8]={};
+    int j=0;
+    for (; j+8<=m; j+=8) {
+#pragma unroll
+      for (int l=0; l<8; ++l) acc[l]=__dadd_rn(acc[l],product(q.coarse[(j+l)*m+t],inner[j+l]));
+    }
+    double y=reduce8(acc);
+    for (; j<m; ++j) y=__dadd_rn(y,product(q.coarse[j*m+t],inner[j]));
+    st[kLift+t]=y;
+    work[t]=product(y,inner[t]);
+  }
+  __syncthreads();
+  if (t<2) st[kDriftLeft+t]=__ddiv_rn(full[t+1],st[kHeatLeft+t]);
+  if (!t) {
+    const double rr=full[0]-__ddiv_rn(product(full[1],full[1]),st[kHeatLeft])-__ddiv_rn(product(full[2],full[2]),st[kHeatRight]);
+    const double energy=rr+total(work,m);
+    st[kKeep]=__ddiv_rn(energy,st[kRho]); st[kRho]=energy;
+    if (!(rr>st[kTolerance])) st[kDone]=1.0;
+  }
+}
+
+extern "C" __global__ void heat_advance(heat::Equation q) {
+  using namespace heat;
+  const double* st=q.step;
+  if (st[kDone]) return;
+  const int4 a=q.range[blockIdx.x];
+  const int i=a.x+threadIdx.x;
+  if (i<a.y) {
+    const double r=q.r[i]-product(q.root[i],st[kDriftLeft+(a.w&1)]);
+    const double p=r+product(q.root[i],st[kLift+(a.w>>1)])+product(st[kKeep],q.p[i]);
+    q.r[i]=r; q.p[i]=p; q.wide[i+a.z]=product(q.inverse[i],p);
+  }
+}
+
+// A group of eight lanes walks a complete row. Warp shuffles perform the
+// same folding tree as the host, followed by any remaining terms in order.
+extern "C" __global__ void heat_gather(heat::Equation q) {
+  using namespace heat;
+  if (q.step[kDone]) return;
+  const int4 a=q.range[blockIdx.x];
+  const int i=a.x+32*blockIdx.y+threadIdx.x/8;
+  const unsigned mask=__ballot_sync(0xffffffffu,i<a.y);
+  if (i>=a.y) return;
+  const int lane=threadIdx.x%8, u=i+a.z;
+  const long begin=q.ptr[u],end=q.ptr[u+1];
+  const int tail=(int)((end-begin)&7);
+  double z=0.0;
+  for (long p=begin+lane;p<end-tail;p+=8) z=__dadd_rn(z,product(q.energy[p],q.wide[q.col[p]]));
+  const long h=end-tail+lane;
+  const double last=lane<tail?product(q.energy[h],q.wide[q.col[h]]):0.0;
+  z+=__shfl_down_sync(mask,z,4,8);
+  z+=__shfl_down_sync(mask,z,2,8);
+  z+=__shfl_down_sync(mask,z,1,8);
+#pragma unroll
+  for (int j=0; j<7; ++j) {
+    const double v=__shfl_sync(mask,last,j,8);
+    if (j<tail) z=__dadd_rn(z,v);
+  }
+  if (!lane) q.s[i]=q.p[i]-product(q.inverse[i],z);
+}

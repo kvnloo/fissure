@@ -46,6 +46,22 @@ extern "C" int fissure_square(const Measure* m, const Block* block, double* squa
 extern "C" int fissure_line(const Measure* m, const Block* a, const Block* b, const double* v, double within, double* out, int threads) {
   return guard([&] { line(Loader(*m, threads, false), *a, *b, v, m->dimension(), within, out, threads); });
 }
+// Optional device storage for repeated large projections. A device without
+// room for the entire measure leaves every line to the processor.
+extern "C" void* fissure_projection(const Measure* m, const u32* item, const i64* counts, i64 k, int threads) {
+  if (m->n <= kSorted || std::endian::native != std::endian::little || m->source->d > 32 * 65535) return nullptr;
+  Gpu* gpu = Gpu::get();
+  if (!gpu) return nullptr;
+  std::unique_ptr<Projection> p;
+  guard([&] { p = std::make_unique<Projection>(*gpu, *m->source, m->order, item, counts, m->n, k, detail::kFine, detail::kHalf, threads); });
+  return p.release();
+}
+extern "C" void fissure_projection_free(void* p) { delete static_cast<Projection*>(p); }
+extern "C" int fissure_cached_line(const Measure* m, const Block* a, const Block* b, const double* v, double within, double* out,
+                                    void* p, const i32* groups, i64 ranges, int threads) {
+  return guard([&] { line(Loader(*m, threads, false), *a, *b, v, m->dimension(), within, out, threads,
+                          static_cast<Projection*>(p), groups, static_cast<int>(ranges)); });
+}
 // Two blocks a, b with scatter matrices A, B: chart = X (A + B) X' for the
 // directions X (r x d), toward = v A and v B for one more direction v, and
 // their inner product. When both matrices are at hand, `deviation` is the
@@ -95,4 +111,8 @@ extern "C" void* fissure_metric(const double* pooled, i64 d, const double* centr
 extern "C" void fissure_metric_free(void* handle) { delete static_cast<Metric*>(handle); }
 extern "C" int fissure_measure(const void* handle, double* x, i64 m, int threads) {
   return guard([&] { static_cast<const Metric*>(handle)->apply(x, m, threads); });
+}
+
+extern "C" int fissure_longest(const Measure* m, const Block* block, double* value, int threads) {
+  return guard([&] { *value = longest(Loader(*m, threads, false), *block, m->dimension(), threads); });
 }

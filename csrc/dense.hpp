@@ -65,41 +65,67 @@ inline void stand(const double* x, i64 m, i64 d, i64 first, double* out) {
 
 inline i64 tile_rows(i64 d) { return std::max<i64>(64, std::min<i64>(4096, (i64{1} << 22) / (8 * std::max<i64>(1, d)))); }
 
-// s += sum_i z_i z_i^T over n rows supplied by load(begin, end, out).
-// s is d x d, symmetric, and may already hold a partial sum. `effort` is the
-// work of loading one row, when that is more than d.
-template <class Load>
-void add_scatter(i64 n, i64 d, Load&& load, double* s, int threads, i64 effort = 0) {
-  const i64 rows = std::min(n, tile_rows(d));
-  const i64 blocks = (d + kBlock - 1) / kBlock;
-  const i64 strips = kBlock / kStrip;
-  const i64 wide = blocks * kBlock;
-  Buffer<double> x(rows * d), columns(rows * wide), out(wide * wide);
-  for (i64 i = 0; i < d; ++i) std::copy(s + i * d + i, s + i * d + d, out.data() + i * wide + i);
-  for (i64 i0 = 0; i0 < n; i0 += rows) {
-    const i64 m = std::min(rows, n - i0);
-    parallel_for(m, std::max<i64>(1, 65536 / std::max({i64{1}, d, effort})), threads,
-                 [&](i64 a, i64 b, int) { load(i0 + a, i0 + b, x.data() + a * d); });
-    const int team = threads_for(m * d * d / 2, 1 << 20, threads);
-    Pool::instance().run(blocks, team, [&](i64 b, int) { detail::pack(x.data(), m, d, b * kBlock, columns.data() + b * m * kBlock); });
-    // One task per block row of the upper triangle.
-    Pool::instance().run(blocks, team, [&](i64 a, int) {
-      std::vector<double> strip(static_cast<std::size_t>(m * kStrip));
-      const double* left = columns.data() + a * m * kBlock;
-      for (i64 q = 0; q < strips; ++q) {
-        for (i64 h = 0; h < m; ++h) {
-          for (i64 r = 0; r < kStrip; ++r) strip[static_cast<std::size_t>(h * kStrip + r)] = left[h * kBlock + q * kStrip + r];
-        }
-        double* c = out.data() + (a * kBlock + q * kStrip) * wide;
-        for (i64 b = a; b < blocks; ++b) detail::tile(strip.data(), columns.data() + b * m * kBlock, m, c + b * kBlock, wide);
-      }
-    });
+// Sums of outer products. One job owns a strip of the upper triangle,
+// and keeps every output element in a register while advancing through
+// a row tile. This is the same sequence of binary64 FMAs as tile(),
+// without making two additional packed copies of each row.
+namespace detail {
+template <int R, int C>
+inline void scatter_tile(const double* a, i64 m, i64 d, double* out, i64 wide, i64 row, i64 col) {
+  vdouble sums[R][C];
+#pragma GCC unroll 8
+  for (int r=0;r<R;++r) {
+#pragma GCC unroll 4
+    for (int c=0;c<C;++c) sums[r][c]=*reinterpret_cast<const vdoubleu*>(out+(row+r)*wide+col+c*kNative);
   }
-  for (i64 i = 0; i < d; ++i) {
-    for (i64 j = i; j < d; ++j) s[i * d + j] = s[j * d + i] = out[i * wide + j];
+  for (i64 t=0;t<m;++t,a+=d) {
+    vdouble right[C];
+#pragma GCC unroll 4
+    for (int c=0;c<C;++c) right[c]=*reinterpret_cast<const vdoubleu*>(a+col+c*kNative);
+#pragma GCC unroll 8
+    for (int r=0;r<R;++r) {
+      const auto left=vsplat(a[row+r]);
+#pragma GCC unroll 4
+      for (int c=0;c<C;++c) sums[r][c]=vfused(left,right[c],sums[r][c]);
+    }
+  }
+#pragma GCC unroll 8
+  for (int r=0;r<R;++r) {
+#pragma GCC unroll 4
+    for (int c=0;c<C;++c) *reinterpret_cast<vdoubleu*>(out+(row+r)*wide+col+c*kNative)=sums[r][c];
   }
 }
+} // namespace detail
 
+template <class Load>
+void add_scatter(i64 n, i64 d, Load&& load, double* s, int threads, i64 effort = 0) {
+  // Even an entirely cached pool must mirror its upper triangle. The
+  // rounded weighted outer products need not be symmetric bit for bit.
+  if (!d) return;
+  constexpr i64 strips=kStrip, vectors=2, columns=vectors*kNative;
+  static_assert(columns%strips==0);
+  const i64 wide=(d+columns-1)/columns*columns;
+  const i64 rows=std::min(n,4*tile_rows(d));
+  // A final SIMD load may cross the end of a row; those lanes always
+  // lie outside the requested columns and are never returned.
+  Buffer<double> x(rows*d+columns),out(wide*wide);
+  for(i64 i=0;i<d;++i) std::copy(s+i*d+i,s+i*d+d,out.data()+i*wide+i);
+  std::vector<std::pair<i64,i64>> work;
+  for(i64 i=0;i<d;i+=strips) {
+    for(i64 j=i/columns*columns;j<d;j+=columns) work.emplace_back(i,j);
+  }
+  for(i64 start=0;start<n;start+=rows) {
+    const i64 m=std::min(n-start,rows);
+    parallel_for(m,std::max<i64>(1,65536/std::max({i64{1},d,effort})),threads,
+                 [&](i64 a,i64 b,int){ load(start+a,start+b,x.data()+a*d); });
+    const int team=threads_for(m*d*d/2,1<<18,threads);
+    Pool::instance().run(static_cast<i64>(work.size()),team,[&](i64 q,int){
+      const auto [i,j]=work[static_cast<std::size_t>(q)];
+      detail::scatter_tile<strips,vectors>(x.data(),m,d,out.data(),wide,i,j);
+    });
+  }
+  for(i64 i=0;i<d;++i) for(i64 j=i;j<d;++j) s[i*d+j]=s[j*d+i]=out[i*wide+j];
+}
 // The right-hand factor of x (m x d) @ w (d x p), packed once for all callers.
 class RightFactor {
  public:

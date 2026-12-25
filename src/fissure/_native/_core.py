@@ -528,7 +528,8 @@ class Fissure:
         n = len(x)
         self._origin_, self._scale_, self._mean_ = x.source.origin, x.source.unit, x.source.mean
         self._sites, self._counts_ref = sites, count
-        self._digest = sites.digest() if sites.raw is array else None
+        sites = sites.compact()
+        self._digest = sites.digest() if self._sites.raw is array else None
         self._is_megascale = len(sites) < n
 
         if len(sites) == 1:
@@ -540,6 +541,9 @@ class Fissure:
             return self
 
         eigenvalues = x.span()
+        if x.store is not None:
+            x.store.close()
+            x.store = None
         graph, self._k_ref, self._rho_ref, self._tau2_ref = contacts(sites, count, len(eigenvalues), spread)
         n_cc, cc = graph.components()
         if n_cc > 1:
@@ -551,7 +555,14 @@ class Fissure:
 
         proposal = graph.propose()
         candidates = int(proposal.max()) + 1
-        z, tested, merges, links, volume = coarsen(x, eigenvalues, owner, count, proposal, graph)
+        try:
+            z, tested, merges, links, volume = coarsen(x, eigenvalues, owner, count, proposal, graph)
+        finally:
+            if x.projection is not None:
+                x.projection.close()
+            # Blocks point back at their rows. Break the cycle before the
+            # next component needs this space for its input.
+            x._held.clear()
         del graph, x
         z, tree, mass, centres, scores = _hierarchy(z, sites, count, links, volume)
         self._report(n, candidates, tested, z, tree, mass, centres, scores)
@@ -601,6 +612,36 @@ class Fissure:
         self._leaf_mass_, self._join_scores_ = mass, scores
         self._leaf_centres_raw_ = self._cand_centres_raw_ = self._raw(centres)
 
+    def _reindex(self, packed, array, rows):
+        """Replace temporary row ids by ids in the original matrix."""
+        sites = self._sites
+        if sites.raw is packed:
+            index = sites.index.copy()
+            external = index < _native.OWN
+            index[external] = rows[index[external]]
+            self._sites = _native.Source(array, index, sites.origin, sites.unit, sites.mean, sites.table, sites._c.device)
+        for child in self._children or ():
+            child._reindex(packed, array, rows)
+
+    def _fit_page(self, array, rows):
+        """Rows are in increasing input order by construction of the partition."""
+        d = array.shape[1]
+        packed = np.empty((len(rows), d), dtype=array.dtype)
+        width = max(1, _TILE // (array.itemsize * d))
+        first = 0
+        while first < len(rows):
+            begin = int(rows[first])
+            last = np.searchsorted(rows, begin + width)
+            part = array[begin:int(rows[last-1]) + 1]
+            if last-first == len(part):
+                packed[first:last] = part
+            else:
+                packed[first:last] = part[rows[first:last] - begin]
+            _native.serial("fissure_retire", _native.Source(part).ref)
+            first = last
+        self._fit(packed, None)
+        self._reindex(packed, array, rows)
+
     def _fit_components(self, array, index, owner, component):
         """Fit every disconnected component on its own rows and join the hierarchies."""
         n, n_cc = len(owner), int(component.max()) + 1
@@ -608,10 +649,15 @@ class Fissure:
         _native.serial("fissure_partition", n, owner, component, n_cc, start, item)
         children = [Fissure(device=self.device) for _ in range(n_cc)]
 
+        paged = index is None and _native.RowStore.mapped(array)
+
         def fit(c):
             rows = item[start[c]:start[c + 1]]
             children[c]._device_resolved_ = self._device_resolved_
-            children[c]._fit(array, rows if index is None else index[rows])
+            if paged:
+                children[c]._fit_page(array, rows)
+            else:
+                children[c]._fit(array, rows if index is None else index[rows])
 
         # Room for one connected table and the graph of a second: while one is cut
         # into proposals, mostly on one thread, the other keeps the processors busy.
@@ -701,7 +747,7 @@ class Fissure:
         if np.max(np.abs(x)) >= bound - 2.0:
             raise ValueError("X_new is outside the numerical range of this reference.")
         # Sites read from the caller's matrix are in its units; a stored table is normalized.
-        sites = self._sites
+        sites = self._sites.compact()
         points = _native.Source(raw if sites.origin is self._origin_ else x, None, sites.origin, sites.unit, sites.mean)
         if not self._k_ref:
             return np.ones((len(x), 1), np.float32), query(sites, points, 1)[1][:, 0]

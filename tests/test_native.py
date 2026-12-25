@@ -54,6 +54,18 @@ def test_nearest_rows_match_brute_force(name, x):
 
 
 
+def test_pooled_upper_triangle_when_all_blocks_are_cached():
+    """The two orders of a weighted outer product round differently."""
+    from fissure._native._support import Rows
+
+    rows = Rows(np.zeros((3, 2)))
+    blocks = rows.moments(np.zeros(3, np.uint16), np.zeros(1, np.int32), np.array([3], np.int64))
+    x, y = 0.1, 0.7
+    assert (3 * x) * y != (3 * y) * x
+    scatter = rows.pooled(blocks, np.array([-x, -y]))
+    assert scatter[0, 1] == scatter[1, 0] == (3 * x) * y
+
+
 def test_singular_values_of_deficient_tables():
     """Exactly deficient tables once kept the rotations going for ever."""
     r = np.random.default_rng(2)
@@ -387,3 +399,122 @@ def test_v0140_one_mode_bound_resolves_cones():
         if Fissure(device="cpu").fit(Xc).n_clusters_ >= 2:
             hits += 1
     assert hits >= 14, f"Expected >= 14/20 cones resolved, got {hits}/20"
+
+
+def test_v0150_lack_and_strip_unit_pair_prevent_kofn_false_split():
+    """Turning off either `lack` or the strip-unit pair leaving test splits this k-of-n null."""
+    from fissure._core import Fissure as PythonFissure
+
+    rng = np.random.default_rng(10000 + 2000 + 100 * 40 + 10 * 3 + 0)
+    n, d, m = 2000, 40, 3
+    order = np.argsort(rng.random((n, d)), axis=1)[:, :m]
+    X = np.zeros((n, d), dtype=np.float32)
+    X[np.arange(n)[:, None], order] = 1.0
+    nat = Fissure(device="cpu").fit(X)
+    py = PythonFissure(device="cpu").fit(X)
+    assert nat.n_clusters_ == 1
+    assert py.n_clusters_ == 1
+
+
+def test_v0150_strip_unit_mouth_prevents_multi_onehot_shatter():
+    """Turning off the strip-unit mouth exit test shatters this 2-column one-hot null (K=1 -> K=12)."""
+    from fissure._core import Fissure as PythonFissure
+
+    rng = np.random.default_rng(777000)
+    z = rng.integers(0, 12, (2000, 2))
+    X = np.eye(12, dtype=np.float32)[z].reshape(2000, 24)
+    nat = Fissure(device="cpu").fit(X)
+    py = PythonFissure(device="cpu").fit(X)
+    assert nat.n_clusters_ == 1
+    assert py.n_clusters_ == 1
+
+
+def test_v0150_native_home_face_bypass_protects_weak_mouth_lobe():
+    """Home-face bypass is required when a hub connects distinct satellite lobes through bypass paths.
+
+    Disabling closed() (home-face check) collapses the 7-group hub-and-spokes table to K=6 and
+    collapses the tighter 8-spoke hub to K=1.
+    """
+    from fissure._core import Fissure as PythonFissure
+
+    def _hub(g, sep, sd):
+        r = np.random.default_rng(7700 + g * 100 + int(sep * 10) + sd)
+        pts = [r.standard_normal((160, 10)) * 1.4]
+        for i in range(g):
+            ang = 2.0 * np.pi * i / g
+            c = np.zeros(10)
+            c[0], c[1], c[2 + (i % 6)] = sep * np.cos(ang), sep * np.sin(ang), 0.8
+            pts.append(r.standard_normal((160, 10)) * 0.75 + c)
+        return np.vstack(pts).astype(np.float32)
+
+    X6 = _hub(6, 4.0, 0)
+    nat6 = Fissure(device="cpu").fit(X6)
+    py6 = PythonFissure(device="cpu").fit(X6)
+    assert nat6.n_clusters_ == 7
+    assert np.array_equal(nat6.labels_, py6.labels_)
+
+    X8 = _hub(8, 3.5, 0)
+    nat8 = Fissure(device="cpu").fit(X8)
+    py8 = PythonFissure(device="cpu").fit(X8)
+    assert nat8.n_clusters_ == 5
+    assert np.array_equal(nat8.labels_, py8.labels_)
+
+def test_v0150_sub_eps_distant_island_no_curvature_crash():
+    """Sub-epsilon distant-island ghost edges are dropped cleanly in native and Python engines."""
+    from fissure._core import Fissure as PythonFissure
+    from fissure._graph import graph as py_graph
+
+    rng = np.random.default_rng(20261224)
+    d = 20
+    a = rng.standard_normal((400, d)).astype(np.float32)
+    b = (rng.standard_normal((400, d)) + np.r_[3.2, np.zeros(d - 1)]).astype(np.float32)
+    c = (rng.standard_normal((400, d)) + np.r_[1.6, 3.2, np.zeros(d - 2)]).astype(np.float32)
+    island = (rng.standard_normal((12, d)) * 0.08 + np.r_[-6.0, np.zeros(d - 1)]).astype(np.float32)
+    X = np.vstack([a, b, c, island])
+
+    w_py = py_graph(X.astype(np.float64), np.ones(len(X), dtype=np.int64), "cpu", d)[0]
+    assert w_py.nnz > 0 and float(w_py.data.min()) >= np.finfo(float).eps
+
+    nat = Fissure(device="cpu").fit(X)
+    py = PythonFissure(device="cpu").fit(X)
+    assert nat.n_clusters_ >= 3
+    assert np.array_equal(nat.labels_, py.labels_)
+    island_labels = nat.labels_[-12:]
+    assert len(np.unique(island_labels)) == 1
+    assert np.sum(nat.labels_[:-12] == island_labels[0]) == 0
+
+
+def test_v0150_mmap_parity_and_low_disk_fallback(tmp_path):
+    """Read-only memory-mapped fits match RAM bit-for-bit and fall back cleanly if temp disk is full."""
+    import subprocess
+    from fissure._native import _native
+
+    rng = np.random.default_rng(42)
+    X = np.vstack([
+        rng.standard_normal((2500, 16)),
+        rng.standard_normal((2500, 16)) + 8.0,
+    ]).astype(np.float32)
+    npy = tmp_path / "mapped.npy"
+    np.save(npy, X)
+    X_mm = np.load(npy, mmap_mode="r")
+    if sys.platform == "linux":
+        assert _native.RowStore.mapped(X_mm)
+
+    m_ram = Fissure(device="cpu").fit(X)
+    m_mm = Fissure(device="cpu").fit(X_mm)
+    assert m_ram.n_clusters_ == 2
+    assert np.array_equal(m_ram.labels_, m_mm.labels_)
+    assert np.array_equal(m_ram.predict(X[:64]), m_mm.predict(X[:64]))
+
+    if sys.platform == "linux":
+        # Enforce RLIMIT_FSIZE < X.nbytes so the temporary copy cannot be written; fit must fall back cleanly.
+        script = (
+            "import resource, sys, numpy as np; from fissure import Fissure; "
+            "X = np.load(sys.argv[1], mmap_mode='r'); "
+            "lim = max(4096, X.nbytes // 2); "
+            "resource.setrlimit(resource.RLIMIT_FSIZE, (lim, lim)); "
+            "m = Fissure(device='cpu').fit(X); "
+            "print(int(m.n_clusters_))"
+        )
+        out = subprocess.check_output([sys.executable, "-c", script, str(npy)], text=True).strip()
+        assert out == "2"
