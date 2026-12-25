@@ -11,6 +11,8 @@ int guard(F&& f) {
   try {
     f();
     return 0;
+  } catch (const OutOfSpace&) {
+    return 5;
   } catch (const std::bad_alloc&) {
     return 1;
   } catch (const std::domain_error&) {

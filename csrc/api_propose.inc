@@ -33,3 +33,10 @@ extern "C" i64 fissure_contract(i64 n, const i64* ptr, const u16* col, const dou
   });
   return count;
 }
+
+extern "C" int fissure_device_propose(i64 n, const i64* ptr, const u16* col, const double* w, const i64* state, i32* labels, int threads) {
+  return guard([&] {
+    const Labels z = propose(Csr{n, ptr, col, w}, state, threads, true);
+    std::copy(z.begin(), z.end(), labels);
+  });
+}

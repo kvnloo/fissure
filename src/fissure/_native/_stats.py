@@ -852,7 +852,39 @@ def coarsen(x, eigenvalues, owner, count, z, contacts):
                 join(i, j, here.meeting, margin)
                 break
         else:
-            found = shared()
+            found = None
+            soon = {}
+            for pair in forest:
+                for i in pair:
+                    if i not in soon:
+                        sh = links[i].sum() / volume[i]
+                        if sh * math.pi**2 / 3.0 >= 1.0:
+                            soon[i] = sh
+            if soon:
+                keys_l, fresh_l = {}, {}
+                for i in soon:
+                    rest = [b for j in range(k) if j != i and members[j] is not None for b in members[j]]
+                    keys_l[i] = key = generation[i], frozenset(rest)
+                    if rest and key not in faces:
+                        fresh_l[key] = members[i], rest
+                if fresh_l:
+                    faces.update(zip(fresh_l, layout.pairs(list(fresh_l.values())).tolist()))
+                scores_l = {}
+                for i, sh in soon.items():
+                    if keys_l[i] in faces:
+                        lv = sh / (1.0 + faces[keys_l[i]][0])
+                        if lv > 0.0:
+                            scores_l[i] = math.log(lv * math.pi**2 / 3.0)
+                best_m, best_t = -math.inf, None
+                for t, (i, j) in enumerate(forest):
+                    if i in scores_l and j in scores_l:
+                        m_l = min(scores_l[i], scores_l[j])
+                        if m_l > best_m or (m_l == best_m and best_t is not None and t < best_t):
+                            best_m, best_t = m_l, t
+                if best_m >= 0.0 and best_t is not None:
+                    found = (*forest[best_t], contact(forest, best_t).meeting, best_m)
+            if found is None:
+                found = shared()
             if found is None:
                 break
             join(*found)

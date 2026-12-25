@@ -15,6 +15,7 @@ struct Measure {
   i64 n;
   const double* axes;  // d x r, or null
   i64 r;
+  BlockPages* pages;
   i64 dimension() const { return axes ? r : source->d; }
 };
 
@@ -23,7 +24,13 @@ struct Measure {
 class Loader {
  public:
   Loader(const Measure& m, int threads, bool turned = true) : m_(m) {
-    if (m.axes && turned) factor_ = std::make_unique<RightFactor>(m.axes, m.source->d, m.r, threads);
+    if (m.pages && m.pages->projected) {
+      shape_ = *m.source;
+      shape_.d = m.r;
+      m_.source = &shape_;
+      m_.axes = nullptr;
+    }
+    if (m_.axes && turned) factor_ = std::make_unique<RightFactor>(m.axes, m.source->d, m.r, threads);
   }
   // Rows on the axes, given by their canonical positions (null: from `first` on).
   void operator()(const u32* position, i64 first, i64 count, double* out) const {
@@ -78,6 +85,7 @@ class Loader {
 
  private:
   void raw(const u32* position, i64 first, i64 count, double* out) const {
+    if (m_.pages) return m_.pages->read(position, first, count, out);
     i64 at[kBatch];
     for (i64 a = 0; a < count; a += kBatch) {
       const i64 have = std::min(kBatch, count - a);
@@ -91,6 +99,7 @@ class Loader {
       for (i64 h = 0; h < d; ++h) out[t * d + h] -= center[h];
     }
   }
+  Source shape_{};
   Measure m_;
   std::unique_ptr<RightFactor> factor_;
 };
@@ -115,7 +124,7 @@ inline void block_moments(const Measure& m, const Blocks& blocks, i64 k, double*
                           double* const* scatter, int threads) {
   const Loader load(m, threads);
   const i64 r = m.dimension(), d = load.columns();
-  constexpr i64 kPiece = 1024;
+  constexpr i64 kPiece = RawBlocks::kMoment;
   std::vector<i64> order(static_cast<std::size_t>(k));
   std::iota(order.begin(), order.end(), 0);
   std::stable_sort(order.begin(), order.end(), [&](i64 a, i64 b) { return blocks.start[a + 1] - blocks.start[a] > blocks.start[b + 1] - blocks.start[b]; });
@@ -210,6 +219,17 @@ class Metric {
     back_ = std::make_unique<RightFactor>(v.data(), r_, d);
   }
   bool valid() const { return factor_.valid(); }
+  i64 stored() const { return factor_.width() * factor_.width() + 2 * d_ * r_; }
+  void write(double* out, i32& rank, double& scale) const {
+    rank = static_cast<i32>(r_);
+    scale = root_;
+    factor_.write(out);
+    out += factor_.width() * factor_.width();
+    if (r_) {
+      along_->write(out);
+      back_->write(out + d_ * r_);
+    }
+  }
   // Dimensions left to the spread once the centres have claimed theirs.
   double free_dimension() const { return free_; }
 
@@ -487,7 +507,7 @@ inline double inner(const Loader& load, const Block& a, const Block& b, i64 d, i
 
 // v' S v for q vectors v (q x d), from the rows.
 inline void forms(const Loader& load, const Block& b, const double* v, i64 q, i64 d, double* out, int threads) {
-  constexpr i64 kPiece = 256;
+  constexpr i64 kPiece = RawBlocks::kForm;
   Buffer<double> lifted, middle;
   v = load.lift(v, q, lifted, threads);
   const double* mean = load.lift(b.mean, 1, middle, threads);
@@ -669,7 +689,8 @@ inline void line(const Loader& load, const Block& a, const Block& b, const doubl
     }
     if (cache) {
       i64 count = 0;
-      for (i64 q = 0; q < table.size(); ++q) if (open[q]) count += table[q].count;
+      for (i64 q = 0; q < table.size(); ++q)
+        if (open[q]) count += table[q].count;
       key.reset(count);
       cache->fetch(n, open.data(), key);
     } else {
@@ -683,7 +704,9 @@ inline void line(const Loader& load, const Block& a, const Block& b, const doubl
           }
           std::vector<double> z(row.size() * static_cast<std::size_t>(d));
           load.plain(row.data(), static_cast<i64>(row.size()), mean[first > 0], z.data());
-          for (std::size_t t = 0; t < row.size(); ++t) found[static_cast<std::size_t>(slot)].push_back(static_cast<u64>(whole(dot(z.data() + static_cast<i64>(t) * d, v, d) + shift[first > 0])) ^ kSign);
+          for (std::size_t t = 0; t < row.size(); ++t)
+            found[static_cast<std::size_t>(slot)].push_back(
+                static_cast<u64>(whole(dot(z.data() + static_cast<i64>(t) * d, v, d) + shift[first > 0])) ^ kSign);
         });
         first += one->count;
       }

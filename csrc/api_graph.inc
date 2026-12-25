@@ -3,8 +3,8 @@
 // Neighbour prefixes for one ranking, or for the spread-corrected and the
 // plain ranking together. dist keeps the first `columns` radii of the first
 // ranking; dilation returns the mean log radius ratio of the last one.
-extern "C" int fissure_neighbours(const Source* sites, const double* spread, i64 k, i64 columns, u16* idx, double* dist, u16* plain,
-                                  double* dilation, int threads) {
+extern "C" int fissure_ranked(const Source* sites, const double* spread, i64 k, i64 columns, u16* idx, double* dist, u16* plain, double* dilation,
+                              double* saved, int threads) {
   return guard([&] {
     const i64 n = sites->n;
     Ranking want[2];
@@ -16,6 +16,7 @@ extern "C" int fissure_neighbours(const Source* sites, const double* spread, i64
       u16* out = (w ? plain : idx) + i * k;
       for (i64 c = 0; c < k; ++c) out[c] = static_cast<u16>(id[c]);
       if (!w) {
+        if (saved) std::copy_n(d2, k, saved + i * k);
         for (i64 c = 0; c < columns; ++c) dist[i * columns + c] = std::sqrt(d2[c]);
       }
       if (w + 1 == wants && columns > 1) {
@@ -31,6 +32,11 @@ extern "C" int fissure_neighbours(const Source* sites, const double* spread, i64
     for (double v : logs) total += v;
     *dilation = columns > 1 ? total / (static_cast<double>(n) * static_cast<double>(columns - 1)) : -1.0;
   });
+}
+
+extern "C" int fissure_neighbours(const Source* sites, const double* spread, i64 k, i64 columns, u16* idx, double* dist, u16* plain, double* dilation,
+                                  int threads) {
+  return fissure_ranked(sites, spread, k, columns, idx, dist, plain, dilation, nullptr, threads);
 }
 
 extern "C" int fissure_balance(const u16* idx, const double* dist, i64 n, i64 stride, i64 columns, double dimension, double* width,
@@ -55,13 +61,18 @@ extern "C" int fissure_shell(const Source* sites, const u16* idx, i64 stride, i6
   });
 }
 
-extern "C" void* fissure_contacts(const Source* sites, const double* spread, const i64* count, const u16* idx, i64 stride, i64 columns,
-                                  const double* width, const i64* population, const double* inverse, const i64* state, int threads) {
+extern "C" void* fissure_connections(const Source* sites, const double* spread, const i64* count, const u16* idx, i64 stride, i64 columns,
+                                     const double* width, const i64* population, const double* inverse, const i64* state, const double* saved,
+                                     int threads) {
   auto g = std::make_unique<Contacts>();
   const int status = guard([&] {
-    build_contacts(*sites, spread, idx, stride, columns, Support{count, width, population, inverse, state}, *g, threads);
+    build_contacts(*sites, spread, idx, stride, columns, Support{count, width, population, inverse, state}, *g, threads, saved);
   });
   return status ? nullptr : g.release();
+}
+extern "C" void* fissure_contacts(const Source* sites, const double* spread, const i64* count, const u16* idx, i64 stride, i64 columns,
+                                  const double* width, const i64* population, const double* inverse, const i64* state, int threads) {
+  return fissure_connections(sites, spread, count, idx, stride, columns, width, population, inverse, state, nullptr, threads);
 }
 extern "C" void fissure_contacts_view(void* handle, i64* nnz, const i64** ptr, const u16** col, const double** w, const double** v, double* clock) {
   const auto* g = static_cast<const Contacts*>(handle);

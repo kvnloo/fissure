@@ -3,6 +3,7 @@
 #include "dense.hpp"
 #include "moving.hpp"
 #include "nearest.hpp"
+#include "gpu.hpp"
 
 namespace fissure {
 
@@ -50,12 +51,13 @@ inline void unite(const u16* idx, i64 n, i64 stride, const i64* len, int threads
 // Size of the largest vertex-biconnected block at each vertex, and a state id
 // shared by vertices whose set of largest blocks is the same.
 inline void populations(const Mesh& mesh, i64 n, i64* population, i64* state) {
-  const i64 m = mesh.col.size() / 2;
-  Buffer<i64> next(n), left(m), right(m);
-  Buffer<i32> discovery(n), low(n), parent(n), seen(n);
+  // A vertex stays on the stack until the block containing its tree
+  // edge closes. A parent that separates several blocks stays in place;
+  // it is added to each block just as it would be on an edge stack.
+  Buffer<i64> next(n);
+  Buffer<i32> discovery(n), low(n), parent(n), live(n);
   discovery.fill(-1);
   parent.fill(-1);
-  seen.fill(-1);
   std::vector<i32> nodes;
   std::vector<i64> start{0};
   nodes.reserve(static_cast<std::size_t>(2 * n));
@@ -70,9 +72,8 @@ inline void populations(const Mesh& mesh, i64 n, i64* population, i64* state) {
       if (next[i] < mesh.ptr[i + 1]) {
         const i64 j = mesh.col[next[i]++];
         if (j == parent[i] || discovery[j] >= discovery[i]) continue;
-        left[top] = i;
-        right[top++] = j;
         if (discovery[j] < 0) {
+          live[top++] = static_cast<i32>(j);
           parent[j] = static_cast<i32>(i);
           i = j;
           discovery[i] = low[i] = step++;
@@ -85,17 +86,9 @@ inline void populations(const Mesh& mesh, i64 n, i64* population, i64* state) {
       if (a >= 0) {
         low[a] = std::min(low[a], low[i]);
         if (low[i] >= discovery[a]) {
-          while (top) {
-            --top;
-            const i64 u = left[top], v = right[top];
-            for (i64 x : {u, v}) {
-              if (seen[x] != block) {
-                seen[x] = block;
-                nodes.push_back(static_cast<i32>(x));
-              }
-            }
-            if (u == a && v == i) break;
-          }
+          nodes.push_back(static_cast<i32>(a));
+          do nodes.push_back(live[--top]);
+          while (live[top] != i);
           ++block;
           start.push_back(static_cast<i64>(nodes.size()));
         }
@@ -524,7 +517,7 @@ inline void drop_zeros(Contacts& g) {
 // Each contact weighs its two ends' masses. v_i is the mean squared step; the
 // clock is the elapsed-time-weighted median of E[d^4] / E[d^2]^2 >= 1, the
 // length-biased duration of a jump relative to its local mean.
-inline void finish_contacts(Contacts& g, const Source& sites, const i64* count, int threads) {
+inline void finish_contacts(Contacts& g, const Source& sites, const i64* count, int threads, const double* squared = nullptr) {
   const i64 n = g.n;
   g.v.reset(n);
   Buffer<double> elapsed(n), ratio(n);
@@ -533,12 +526,12 @@ inline void finish_contacts(Contacts& g, const Source& sites, const i64* count, 
     Gauge gauge(sites, sites);
     for (i64 i = a; i < b; ++i) {
       double degree = 0.0, second = 0.0, fourth = 0.0;
-      gauge.stand(i);
+      if (!squared) gauge.stand(i);
       for (i64 p = g.ptr[i]; p < g.ptr[i + 1]; ++p) {
         const i64 j = g.col[p];
-        if (p + 8 < g.ptr[i + 1]) gauge.expect(g.col[p + 8]);
+        if (!squared && p + 8 < g.ptr[i + 1]) gauge.expect(g.col[p + 8]);
         g.w[p] *= 0.5 * static_cast<double>(count[i] + count[j]);
-        const double d2 = gauge(j);
+        const double d2 = squared ? squared[p] : gauge(j);
         degree += g.w[p];
         second += g.w[p] * d2;
         fourth += g.w[p] * d2 * d2;
@@ -581,14 +574,98 @@ inline void finish_contacts(Contacts& g, const Source& sites, const i64* count, 
   for (i64 i = 0; i < n; ++i) g.v[i] = g.v[i] > 0.0 ? g.v[i] / mean : 1.0;
 }
 
+// Build the sorted union of ordinary directed lists and evaluate each
+// pair in the same order as the sparse dot product of the host.
+inline bool meet_graph(Gpu& gpu, const Source& sites, const i64* counts, const i64* base, const u16* idx, i64 stride, const double* excess,
+                       const double* middle, const double* caps, Contacts& g, int threads) {
+  using Address = detail::Driver::Address;
+  struct Job {
+    i32 n, d;
+    double inverse;
+    Address base, count, raw, col, val, back, write, from, start, ids, weight, squared, invalid;
+  } x{};
+  const i64 n = sites.n, d = sites.d, e = base[n], room = 2 * e;
+  if (!(sites.unit > std::ldexp(1.0, -1000) && sites.unit < std::ldexp(1.0, 1000)) || n > 65536 || n < 3 || !e || d > 65536 || n * d > (i64{1} << 24))
+    return false;
+  for (i64 i = 0; i < n; ++i)
+    if (base[i + 1] - base[i] > 256) return false;
+  detail::Queue queue(gpu);
+  x.n = static_cast<i32>(n);
+  x.d = static_cast<i32>(d);
+  x.inverse = 1.0 / sites.unit;
+  const i64 u = (e + 3) / 4, v = (room + 3) / 4;
+  const i64 input = n + 1 + n * d + e + u + (n + 2) / 2;
+  const i64 output = n + 2 + v + 2 * room;
+  detail::Remote io(gpu, 8 * std::max(input, output), true);
+  detail::Remote work(gpu, 8 * (input + (n + 2) / 2 + u), false);
+  auto* p = io.as<double>();
+  x.base = work.at;
+  std::memcpy(p, base, 8 * (n + 1));
+  x.raw = x.base + 8 * (n + 1);
+  auto* rows = p + n + 1;
+  x.val = x.raw + 8 * n * d;
+  auto* weights = rows + n * d;
+  x.col = x.val + 8 * e;
+  auto* columns = reinterpret_cast<u16*>(weights + e);
+  x.back = x.col + 8 * u;
+  x.write = x.back + 8 * ((n + 2) / 2);
+  x.from = x.write + 8 * ((n + 2) / 2);
+  std::memset(p + input - (n + 2) / 2, 0, 8 * ((n + 2) / 2));
+  parallel_for(n, 128, threads, [&](i64 a, i64 b, int) {
+    for (i64 i = a; i < b; ++i) {
+      load_raw(sites, i, rows + i * d);
+      const double scale = std::min(middle[i], caps[i]);
+      for (i64 t = base[i]; t < base[i + 1]; ++t) {
+        columns[t] = idx[i * stride + t - base[i]];
+        weights[t] = detail::kernel(excess[t], scale);
+      }
+    }
+  });
+  Gpu::check(gpu.upload(work.at, io.host, 8 * input, queue));
+  // The invalid flag and the first row start must be zero. They can
+  // reuse the same pinned bytes as the empty incoming counts.
+  x.invalid = io.at;
+  x.start = x.invalid + 8;
+  x.ids = x.start + 8 * (n + 1);
+  x.weight = x.ids + 8 * v;
+  x.squared = x.weight + 8 * room;
+  Gpu::check(gpu.upload(io.at, p + input - (n + 2) / 2, 16, queue));
+  i32 emit = 0;
+  void* args[] = {&x, &emit};
+  gpu.run(Gpu::kMeetSort, queue, n, 1, 0, args);
+  gpu.run(Gpu::kMeetOffset, queue, 1, 1, 0, args);
+  gpu.run(Gpu::kMeetBack, queue, n, 1, 0, args);
+  gpu.run(Gpu::kMeetRow, queue, n, 1, 0, args);
+  emit = 1;
+  gpu.run(Gpu::kMeetOffset, queue, 1, 1, 0, args);
+  gpu.run(Gpu::kMeetRow, queue, n, 1, 0, args);
+  gpu.run(Gpu::kMeetPairs, queue, n, 1, 0, args);
+  gpu.run(Gpu::kMeetDistance, queue, n, 1, 0, args);
+  Gpu::check(gpu.download(io.host, io.at, 8 * output, queue));
+  Gpu::check(gpu.wait(queue));
+  if (*io.as<u32>()) return false;
+  auto* ptr = io.as<i64>() + 1;
+  const i64 edges = ptr[n];
+  if (edges < e || edges > room) throw std::logic_error("Invalid transposed graph size.");
+  g.n = n;
+  g.ptr.reset(n + 1);
+  g.col.reset(edges);
+  g.w.reset(edges);
+  std::memcpy(g.ptr.data(), ptr, 8 * (n + 1));
+  std::memcpy(g.col.data(), p + n + 2, 2 * edges);
+  std::memcpy(g.w.data(), p + n + 2 + v, 8 * edges);
+  finish_contacts(g, sites, counts, threads, p + n + 2 + v + room);
+  return true;
+}
+
 // Assemble the measure from exact neighbour prefixes idx (n x stride).
 //
 // Without distance ties W_ij = K_ij + K_ji + sum_h K_ih K_jh on the union of
 // the two directed lists. A shell of tied neighbours at the last radius has no
 // first member; there W is the expectation over one uniform order of the shell
 // shared by both ends.
-inline void build_contacts(const Source& sites, const double* spread, const u16* idx, i64 stride, i64 columns, const Support& s,
-                           Contacts& g, int threads) {
+inline void build_contacts(const Source& sites, const double* spread, const u16* idx, i64 stride, i64 columns, const Support& s, Contacts& g,
+                           int threads, const double* saved = nullptr) {
   const i64 n = sites.n, d = sites.d;
   Buffer<i64> sizes(n), start(n + 1);
   for (i64 i = 0; i < n; ++i) {
@@ -602,11 +679,14 @@ inline void build_contacts(const Source& sites, const double* spread, const u16*
     std::vector<double> d2(static_cast<std::size_t>(columns)), x(static_cast<std::size_t>(d));
     for (i64 i = a; i < b; ++i) {
       load_normalized(sites, i, x.data());
-      gauge.stand(i);
-      for (i64 t = 0; t < columns; ++t) {
-        const i64 j = idx[i * stride + t];
-        if (t + 8 < columns) gauge.expect(idx[i * stride + t + 8]);
-        d2[static_cast<std::size_t>(t)] = gauge(j) + (spread ? spread[i] + spread[j] : 0.0);
+      if (saved) std::copy_n(saved + i * stride, columns, d2.data());
+      else {
+        gauge.stand(i);
+        for (i64 t = 0; t < columns; ++t) {
+          const i64 j = idx[i * stride + t];
+          if (t + 8 < columns) gauge.expect(idx[i * stride + t + 8]);
+          d2[static_cast<std::size_t>(t)] = gauge(j) + (spread ? spread[i] + spread[j] : 0.0);
+        }
       }
       const i64 m = sizes[i];
       first[i] = d2[0];
@@ -631,19 +711,31 @@ inline void build_contacts(const Source& sites, const double* spread, const u16*
       nearest[i] = idx[i * stride];
     }
     resolution(sites, s, Shell{one.data(), nearest.data()}, first.data(), caps.data(), threads);
+    if (sites.device && columns <= 256 && start[n] >= 65536) {
+      if (Gpu* gpu = Gpu::get()) {
+        try {
+          if (meet_graph(*gpu, sites, s.count, start.data(), idx, stride, excess.data(), middle.data(), caps.data(), g, threads)) return;
+        } catch (const std::bad_alloc&) {
+        }
+      }
+    }
     // Kernel values follow their neighbour through a sort by id.
     Buffer<u16> col(start[n]);
     Buffer<double> k(start[n]);
+    const bool measured = saved && !spread;
+    Buffer<double> radius(measured ? start[n] : 0);
     parallel_for(n, 1024, threads, [&](i64 a, i64 b, int) {
-      std::vector<std::pair<u16, double>> row;
+      std::vector<u32> row;
       for (i64 i = a; i < b; ++i) {
         const double scale = std::min(middle[i], caps[i]);
-        row.clear();
-        for (i64 t = 0; t < sizes[i]; ++t) row.emplace_back(idx[i * stride + t], detail::kernel(excess[start[i] + t], scale));
+        row.resize(sizes[i]);
+        for (i64 t = 0; t < sizes[i]; ++t) row[t] = (static_cast<u32>(idx[i * stride + t]) << 16) | static_cast<u16>(t);
         std::sort(row.begin(), row.end());
         for (i64 t = 0; t < sizes[i]; ++t) {
-          col[start[i] + t] = row[static_cast<std::size_t>(t)].first;
-          k[start[i] + t] = row[static_cast<std::size_t>(t)].second;
+          const i64 rank = static_cast<u16>(row[t]);
+          col[start[i] + t] = static_cast<u16>(row[t] >> 16);
+          k[start[i] + t] = detail::kernel(excess[start[i] + rank], scale);
+          if (measured) radius[start[i] + t] = saved[i * stride + rank];
         }
       }
     });
@@ -652,21 +744,36 @@ inline void build_contacts(const Source& sites, const double* spread, const u16*
       const detail::Reverse back = detail::reverse(n, start.data(), col.data());
       detail::unite(n, start.data(), col.data(), back, g, threads);
     }
+    Buffer<double> squared(measured ? g.ptr[n] : 0);
     std::vector<std::vector<double>> marks(static_cast<std::size_t>(std::max(1, threads)));
     std::atomic<bool> empty{false};
     parallel_for(n, 128, threads, [&](i64 a, i64 b, int slot) {
       std::vector<double>& mark = marks[static_cast<std::size_t>(slot)];
-      if (mark.empty()) mark.assign(static_cast<std::size_t>(n), 0.0);
+      if (mark.empty()) mark.assign(static_cast<std::size_t>((1 + measured) * n), 0.0);
       for (i64 i = a; i < b; ++i) {
         mark[static_cast<std::size_t>(i)] = 1.0;
-        for (i64 t = start[i]; t < start[i + 1]; ++t) mark[col[t]] = k[t];
+        for (i64 t = start[i]; t < start[i + 1]; ++t) {
+          mark[col[t]] = k[t];
+          if (measured) mark[n + col[t]] = radius[t];
+        }
         for (i64 p = g.ptr[i + 1]; p-- > g.ptr[i];) {
           const i64 j = g.col[p];
           if (j < i) break;  // written by the row that owns the pair
           double w = mark[static_cast<std::size_t>(j)];
           for (i64 t = start[j]; t < start[j + 1]; ++t) w += k[t] * mark[col[t]];
           g.w[p] = w;
-          g.w[detail::locate(g.col.data(), g.ptr[j], g.ptr[j + 1], static_cast<u16>(i))] = w;
+          const i64 opposite = detail::locate(g.col.data(), g.ptr[j], g.ptr[j + 1], static_cast<u16>(i));
+          g.w[opposite] = w;
+          if (measured) {
+            // Each pair is on at least one ordered list. The raw gauge
+            // is symmetric, including the fused accumulation order.
+            double d2 = mark[n + j];
+            if (!mark[j]) {
+              const i64 at = detail::locate(col.data(), start[j], start[j + 1], static_cast<u16>(i));
+              if (at >= 0) d2 = radius[at];
+            }
+            squared[p] = squared[opposite] = d2;
+          }
           if (w == 0.0) empty.store(true, std::memory_order_relaxed);
         }
         mark[static_cast<std::size_t>(i)] = 0.0;
@@ -674,7 +781,7 @@ inline void build_contacts(const Source& sites, const double* spread, const u16*
       }
     });
     if (empty.load()) detail::drop_zeros(g);
-    finish_contacts(g, sites, s.count, threads);
+    finish_contacts(g, sites, s.count, threads, measured && !empty.load() ? squared.data() : nullptr);
     return;
   }
 

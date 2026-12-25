@@ -1261,13 +1261,45 @@ def coarsen(x, eigenvalues, owner, z, w, energy, variation, clock, state=None):
             inside -= out
 
     while True:
-        for i, j in _frontier(links, volume):
+        forest = list(_frontier(links, volume))
+        for i, j in forest:
             here = contact(i, j)
             margin = here.margin(links[i][j] / min(volume[i], volume[j]))
             if margin >= 0.0:
                 break
         else:
-            found = shared()
+            found = None
+            soon = {}
+            for pair in forest:
+                for i in pair:
+                    if i not in soon:
+                        sh = sum(links[i].values()) / volume[i]
+                        if sh * math.pi**2 / 3.0 >= 1.0:
+                            soon[i] = sh
+            if soon:
+                scores_l = {}
+                for i, sh in soon.items():
+                    others = [j for j in range(k) if j != i and parts[j] is not None]
+                    if not others:
+                        continue
+                    rest_members = frozenset(b for j in others for b in parts[j].members)
+                    key = generation[i], rest_members
+                    if key not in faces:
+                        rest_sites = np.concatenate([group[j] for j in others])
+                        faces[key] = _pair(w, energy, variation, group[i], rest_sites)
+                    lv = sh / (1.0 + faces[key][0])
+                    if lv > 0.0:
+                        scores_l[i] = math.log(lv * math.pi**2 / 3.0)
+                best_m, best_t = -math.inf, None
+                for t, (i, j) in enumerate(forest):
+                    if i in scores_l and j in scores_l:
+                        m_l = min(scores_l[i], scores_l[j])
+                        if m_l > best_m or (m_l == best_m and best_t is not None and t < best_t):
+                            best_m, best_t = m_l, t
+                if best_m >= 0.0 and best_t is not None:
+                    found = (*forest[best_t], best_m)
+            if found is None:
+                found = shared()
             if found is None:
                 break
             i, j, margin = found

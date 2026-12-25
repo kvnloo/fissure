@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import functools
 import math
 import os
 import sys
 import mmap
 import tempfile
+import threading
+from contextlib import contextmanager
 from ctypes import POINTER, byref, c_double, c_int, c_int32, c_int64, c_void_p
 from pathlib import Path
 
@@ -66,7 +69,7 @@ class _Source(ctypes.Structure):
 class Measure(ctypes.Structure):
     """The rows of a source in canonical order, optionally on some axes."""
 
-    _fields_ = [("source", c_void_p), ("order", c_void_p), ("n", c_int64), ("axes", c_void_p), ("rank", c_int64)]
+    _fields_ = [("source", c_void_p), ("order", c_void_p), ("n", c_int64), ("axes", c_void_p), ("rank", c_int64), ("pages", c_void_p)]
 
     def __init__(self, source, order=None, axes=None):
         super().__init__(ctypes.addressof(source._c), _at(order), len(source), _at(axes), 0 if axes is None else axes.shape[1])
@@ -98,8 +101,24 @@ def _processors():
     return min(count, _quota())
 
 
+_worker = threading.local()
+
+
+@contextmanager
+def team(slots):
+    previously = getattr(_worker, "slots", None)
+    _worker.slots = slots
+    try:
+        yield
+    finally:
+        _worker.slots = previously
+
+
 def threads():
     """Threads for the kernels: an explicit request, or every processor at hand."""
+    slots = getattr(_worker, "slots", None)
+    if slots is not None:
+        return slots()
     for name in ("FISSURE_NUM_THREADS", "OMP_NUM_THREADS"):
         value = os.environ.get(name, "")
         if value.isdigit() and int(value) > 0:
@@ -113,6 +132,8 @@ def _at(a):
 
 
 def _check(status):
+    if status == 5:
+        raise OSError(errno.ENOSPC, "Not enough space for temporary row storage.")
     if status:
         raise _ERRORS.get(status, RuntimeError("A native kernel failed."))
 
@@ -220,10 +241,14 @@ class Source:
         count = int(np.count_nonzero(take))
         # A row of zeros, when there are no borrowed sites, is only the
         # placeholder for owned positions during serialization.
-        packed = np.zeros((max(1, count), self.d), dtype=self.raw.dtype)
+        # The native gather copies whole physical rows, even if this
+        # source subsequently reads only the varying columns.
+        packed = np.zeros((max(1, count), self.raw.shape[1]), dtype=self.raw.dtype)
         if count:
             serial("fissure_gather_sites", Source(self.raw).ref, self.index[take], count, packed)
             index[take] = np.arange(count, dtype=np.uint32)
+        if self._c.columns:
+            packed = np.ascontiguousarray(packed[:, self._columns])
         return Source(packed, index, self.origin, self.unit, self.mean, self.table, self._c.device)
 
     def digest(self):
@@ -319,11 +344,13 @@ def count(name, *args):
 class RowStore:
     """Temporary page-order permutation of an immutable contiguous file."""
 
+    capacity = 2 * call_int("fissure_window")
+
     @staticmethod
     def mapped(raw):
         # Do not even advise the OS to drop a page unless the *mapping* is
         # read-only. A read-only ndarray view can still have a dirty parent.
-        if not (sys.platform == "linux" and isinstance(raw, np.ndarray) and raw.flags.c_contiguous
+        if not (sys.platform == "linux" and isinstance(raw, np.ndarray) and raw.nbytes > RowStore.capacity // 16 and raw.flags.c_contiguous
                 and raw.flags.aligned and not raw.flags.writeable and raw.dtype in (np.float32, np.float64)
                 and raw.strides == (raw.shape[1] * raw.itemsize, raw.itemsize)):
             return False
@@ -345,6 +372,29 @@ class RowStore:
         if getattr(self, "handle", None):
             _lib.fissure_pages_free.restype = None
             _lib.fissure_pages_free(self.handle)
+            self.handle = None
+            self.file.close()
+
+    def __del__(self):
+        self.close()
+
+
+class BlockStore:
+    """Temporary proposal-contiguous ranges of normalized rows."""
+
+    def __init__(self, store, projected):
+        self.file = tempfile.TemporaryFile()
+        make = _lib.fissure_block_pages
+        make.restype = c_void_p
+        self.handle = c_void_p(make(store.handle, c_int64(self.file.fileno()), c_int64(int(projected))))
+        if not self.handle:
+            self.file.close()
+            raise MemoryError("Could not open the member row store.")
+
+    def close(self):
+        if getattr(self, "handle", None):
+            _lib.fissure_block_pages_free.restype = None
+            _lib.fissure_block_pages_free(self.handle)
             self.handle = None
             self.file.close()
 
@@ -409,13 +459,13 @@ class Metric:
 class Contacts:
     """The reversible contact measure, owned by the kernels and viewed as arrays."""
 
-    def __init__(self, sites, spread, count, idx, columns, width, population, inverse, state):
+    def __init__(self, sites, spread, count, idx, columns, width, population, inverse, state, saved=None):
         self.device = bool(sites._c.device)
-        make = _lib.fissure_contacts
+        make = _lib.fissure_connections
         make.restype = c_void_p
         n = len(sites)
         self._handle = make(sites.ref, _at(spread), _at(count), _at(idx), c_int64(idx.shape[1]), c_int64(columns), _at(width),
-                            _at(population), _at(inverse), _at(state), c_int(threads()))
+                            _at(population), _at(inverse), _at(state), _at(saved), c_int(threads()))
         if not self._handle:
             raise MemoryError("Not enough memory for the contact graph.")
         nnz, clock = c_int64(), c_double()
@@ -446,7 +496,7 @@ class Contacts:
     def propose(self):
         labels = np.empty(self.n, np.int32)
         state = self.state
-        call("fissure_propose", self.n, self.ptr, self.col, self.w, state, labels)
+        call("fissure_device_propose" if self.device else "fissure_propose", self.n, self.ptr, self.col, self.w, state, labels)
         return labels
 
     def quotient(self, labels):

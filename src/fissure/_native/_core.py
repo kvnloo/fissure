@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import errno
 import heapq
 import math
 import operator
 import threading
+import tempfile
+from contextlib import nullcontext
 import warnings
 from typing import Optional, Tuple
 
@@ -447,22 +450,32 @@ def _side_by_side(work, need, room):
         for helper in helpers:
             helper.join()
     if failure is not None:
-        raise failure
+        # Its traceback includes these worker closures and the failed row
+        # store. Break the cycle before a caller retries without paging.
+        try:
+            raise failure
+        finally:
+            failure = None
 
 
 class Fissure:
     """Infer connected populations and a hierarchy without a resolution knob.
 
-    ``device`` may be ``"cpu"``, ``"cuda"`` or ``"auto"``. A CUDA device filters
-    large neighbour searches; every number of the model is computed on the
-    processor, so the answer does not depend on the device.
+    ``device`` may be ``"cpu"``, ``"cuda"`` or ``"auto"``. CUDA can accelerate
+    neighbour searches, graph operations and projections. Candidate searches
+    retain all possible ties for exact ranking. The processor supplies the
+    same operations when an accelerator or its scratch space is unavailable.
     All observations participate in fitting. Beyond the packed graph capacity
     (65,536 sites) the graph is a deterministic Voronoi approximation.
     Disconnected components of the reversible contact graph are independent
     Markov chains and are inferred on their own empirical supports.
 
-    The matrix is read in place. A fitted model refers to it for ``predict``
-    and says so if it has been changed since; pass a copy to keep it apart.
+    A fitted model refers to the original matrix for ``predict``. Keep that
+    matrix unchanged, or pass a copy to keep it apart. On Linux a read-only,
+    C-contiguous float32 or float64 file mapping can be read in windows;
+    intermediate row orders use the system temporary directory and, when
+    available, a bounded portion of device memory. Labels and row indices
+    still require space proportional to the number of observations.
     """
 
     def __init__(self, device: str = "auto") -> None:
@@ -517,13 +530,26 @@ class Fissure:
             model._X_ref = model._leaf_centres_raw_ = model._cand_centres_raw_ = np.empty((1, 0))
             model._is_megascale = False
         else:
-            model._fit(array, None)
+            backend = model._device_resolved_
+            try:
+                model._fit(array, None)
+            except OSError as error:
+                if not (_native.RowStore.mapped(array) and error.errno in (errno.ENOSPC, errno.EDQUOT, errno.EFBIG)):
+                    raise
+                model = None
+            if model is None:
+                # Drop all partial fits (including the exception traceback)
+                # before restarting with the ordinary matrix reader.
+                warnings.warn("Insufficient temporary space; retrying with the full matrix in host memory.", RuntimeWarning, stacklevel=2)
+                model = Fissure(self.device)
+                model._device_resolved_ = backend
+                model._fit(array, None, pages=False)
         self.__dict__.update(model.__dict__)
         return self
 
-    def _fit(self, array, index):
+    def _fit(self, array, index, *, pages=True):
         """Fit the rows of ``array`` listed in ``index`` (all rows when None)."""
-        x = Rows(array, index, self._device_resolved_ == "cuda")
+        x = Rows(array, index, self._device_resolved_ == "cuda", pages=pages)
         sites, owner, count, spread = quadrature(x)
         n = len(x)
         self._origin_, self._scale_, self._mean_ = x.source.origin, x.source.unit, x.source.mean
@@ -541,7 +567,7 @@ class Fissure:
             return self
 
         eigenvalues = x.span()
-        if x.store is not None:
+        if x.store is not None and not x.external:
             x.store.close()
             x.store = None
         graph, self._k_ref, self._rho_ref, self._tau2_ref = contacts(sites, count, len(eigenvalues), spread)
@@ -551,13 +577,17 @@ class Fissure:
             # Markov chain: each connected component has zero transition
             # rate to all others and is inferred on its own support.
             del x, graph, spread
-            return self._fit_components(array, index, owner, _canonical_order(cc, sites, count)[0][cc])
+            return self._fit_components(array, index, owner, _canonical_order(cc, sites, count)[0][cc], pages)
 
         proposal = graph.propose()
         candidates = int(proposal.max()) + 1
         try:
             z, tested, merges, links, volume = coarsen(x, eigenvalues, owner, count, proposal, graph)
         finally:
+            if x.blocks is not None:
+                x.blocks.close()
+            if x.store is not None:
+                x.store.close()
             if x.projection is not None:
                 x.projection.close()
             # Blocks point back at their rows. Break the cycle before the
@@ -623,38 +653,64 @@ class Fissure:
         for child in self._children or ():
             child._reindex(packed, array, rows)
 
-    def _fit_page(self, array, rows):
-        """Rows are in increasing input order by construction of the partition."""
-        d = array.shape[1]
-        packed = np.empty((len(rows), d), dtype=array.dtype)
-        width = max(1, _TILE // (array.itemsize * d))
-        first = 0
-        while first < len(rows):
-            begin = int(rows[first])
-            last = np.searchsorted(rows, begin + width)
-            part = array[begin:int(rows[last-1]) + 1]
-            if last-first == len(part):
-                packed[first:last] = part
-            else:
-                packed[first:last] = part[rows[first:last] - begin]
-            _native.serial("fissure_retire", _native.Source(part).ref)
-            first = last
+    def _fit_staged(self, array, rows, staged, first):
+        shape = len(rows), array.shape[1]
+        stride = array.itemsize * shape[1]
+        offset = int(first) * stride
+        if len(rows) * stride > _native.RowStore.capacity:
+            packed = np.memmap(staged, dtype=array.dtype, mode="r", offset=offset, shape=shape)
+        else:
+            packed = np.empty(shape, dtype=array.dtype)
+            _native.serial("fissure_unstage", staged.fileno(), offset, packed.nbytes, packed)
         self._fit(packed, None)
         self._reindex(packed, array, rows)
 
-    def _fit_components(self, array, index, owner, component):
+    def _fit_page(self, array, rows):
+        """Rows are in increasing input order by construction of the partition."""
+        d = array.shape[1]
+        shape = (len(rows), d)
+        size = array.itemsize * d
+        width = max(1, _TILE // size)
+        spill = size * len(rows) > _native.RowStore.capacity
+        with tempfile.TemporaryFile() if spill else nullcontext() as file:
+            if not spill:
+                packed = np.empty(shape, dtype=array.dtype)
+            first = 0
+            while first < len(rows):
+                begin = int(rows[first])
+                last = np.searchsorted(rows, np.uint64(begin + width))
+                part = array[begin:int(rows[last-1]) + 1]
+                try:
+                    batch = part if last-first == len(part) else part[rows[first:last] - begin]
+                    if spill:
+                        if file.write(memoryview(batch)) != batch.nbytes:
+                            raise OSError("Incomplete component row store.")
+                    else:
+                        packed[first:last] = batch
+                finally:
+                    _native.serial("fissure_retire", _native.Source(part).ref)
+                first = last
+            if spill:
+                file.flush()
+                packed = np.memmap(file, dtype=array.dtype, mode="r", shape=shape)
+            self._fit(packed, None)
+            self._reindex(packed, array, rows)
+
+    def _fit_components(self, array, index, owner, component, pages):
         """Fit every disconnected component on its own rows and join the hierarchies."""
         n, n_cc = len(owner), int(component.max()) + 1
         start, item = np.empty(n_cc + 1, np.int64), np.empty(n, np.uint32)
         _native.serial("fissure_partition", n, owner, component, n_cc, start, item)
         children = [Fissure(device=self.device) for _ in range(n_cc)]
 
-        paged = index is None and _native.RowStore.mapped(array)
+        paged = pages and index is None and _native.RowStore.mapped(array)
 
         def fit(c):
             rows = item[start[c]:start[c + 1]]
             children[c]._device_resolved_ = self._device_resolved_
-            if paged:
+            if staged is not None:
+                children[c]._fit_staged(array, rows, staged, start[c])
+            elif paged:
                 children[c]._fit_page(array, rows)
             else:
                 children[c]._fit(array, rows if index is None else index[rows])
@@ -662,8 +718,42 @@ class Fissure:
         # Room for one connected table and the graph of a second: while one is cut
         # into proposals, mostly on one thread, the other keeps the processors busy.
         d = array.shape[1]
+        sizes = np.diff(start)
+        need = _memory(np.minimum(sizes, CAPACITY), d)
         room = _memory(CAPACITY, d) + _memory(CAPACITY, 1) + _TILE
-        _side_by_side(fit, _memory(np.minimum(np.diff(start), CAPACITY), d), room)
+        slots = _native.threads()
+        if self._device_resolved_ == "cuda":
+            need = need + sizes * (48 + (array.itemsize * d if paged else 0))
+            room = max(room, slots * 16 * _TILE)
+        # No schedule can be fitting more jobs than the smallest ones
+        # whose combined request fits. A worker itself is a caller.
+        most = max(1, min(slots, int(np.count_nonzero(np.cumsum(np.sort(need)) <= room))))
+        remaining = n_cc
+        accounting = threading.Lock()
+
+        def available():
+            # Host work can use idle helpers from the one process-wide
+            # pool. A device team also needs space for its own streams.
+            return slots if self._device_resolved_ == "cpu" else slots // min(most, remaining)
+
+        def run(c):
+            nonlocal remaining
+            with _native.team(available):
+                fit(c)
+            with accounting:
+                remaining -= 1
+
+        # The stable, packed route costs one source read, one stage write,
+        # and one stage read. When the sum of the component spans is shorter
+        # than that, use the original ordered gathers.
+        transpose = False
+        if paged:
+            tails = item[start[1:] - 1].astype(np.int64)
+            transpose = int(np.sum(tails - item[start[:-1]] + 1)) > 3 * n
+        with tempfile.TemporaryFile() if transpose else nullcontext() as staged:
+            if staged is not None:
+                _native.call("fissure_stage", _native.Source(array).ref, start, item, n_cc, staged.fileno())
+            _side_by_side(run, need, room)
         leaf_maps, tree, mass, centres_raw, scores, cand_maps, cand_joins, cand_margins, cand_raw = _compose_components(
             children, self._origin_, self._scale_, self._mean_
         )

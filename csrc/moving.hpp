@@ -172,6 +172,9 @@ class Mover {
       if (!size_[c]) free_[vacant_++] = static_cast<u16>(c);
     }
     moved_ = 0.0;
+    for (i64 h = 0; h < n_; ++h) high_[h] = vol(h);
+    if (settled)
+      for (i64 i = 0; i < n_; ++i) at_[i] = vol(label_[i]);
     if (settled) judge(labels, longest, threads);
     own_.fit(n_, longest);
     const i64 moves = sweep(order);
@@ -185,7 +188,7 @@ class Mover {
 
   // Contacts of one site by group. The slot of a group follows the lanes.
   struct Tally {
-    std::vector<double> score;  // per slot; zero between visits
+    std::vector<i64> score;     // per slot; zero between visits
     std::vector<double> value;  // per contact
     std::vector<i32> slot;      // per contact
     void fit(i64 groups, i64 contacts) {
@@ -214,31 +217,39 @@ class Mover {
     const u16* col = g_.col + begin;
     const double* w = g_.w + begin;
     const i32 old = label_[i];
-    double *score = t.score.data(), *value = t.value.data();
-    i32* slot = t.slot.data();
+    i64* __restrict score = t.score.data();
+    i32* __restrict slot = t.slot.data();
+    const u16* __restrict labels = label_.data();
+    const double di = degree_[i], rest = vol(old) - di;
+    i64 active = 0;
     double self = 0.0;
+    score[old] = 1.0;
     for (i64 p = 0; p < degree; ++p) {
-      const i32 j = col[p], h = label_[j];
-      const i32 c = h == old ? static_cast<i32>(p % kLanes) : h + static_cast<i32>(kLanes);
-      slot[p] = c;
-      score[c] += w[p];
+      const i32 j = col[p], h = labels[j];
+      const i64 prev = score[h];
+      score[h] = prev + static_cast<i64>(w[p]);
       self = j == i ? w[p] : self;
+      slot[active] = h;
+      active += prev == 0;
     }
-    const double di = degree_[i];
-    for (i64 p = 0; p < degree; ++p) value[p] = score[slot[p]] * total_ - di * vol_[slot[p]];
-    const double top = maximum(value, degree);
-    const double own = score[0] + score[1] + score[2] + score[3] - self;
-    const double rest = vol(old) - di;  // volume left behind, exact
+    const double own = score[old] - 1.0 - self;
+    score[old] = 0;
     double best = own * total_ - di * rest, to_score = own, to_vol = rest;
     i32 dest = old;
-    if (top > best) {
-      const i32 c = slot[std::find(value, value + degree, top) - value];
-      dest = c - static_cast<i32>(kLanes);
-      best = top;
-      to_score = score[c];
-      to_vol = vol_[c];
+    double top = -kInf;
+    for (i64 p = 0; p < active; ++p) {
+      const i32 h = slot[p];
+      const double sum = score[h], v = vol(h);
+      const double y = sum * total_ - di * v;
+      top = std::max(y, top);
+      if (y > best) {
+        best = y;
+        dest = h;
+        to_score = sum;
+        to_vol = v;
+      }
+      score[h] = 0;
     }
-    for (i64 p = 0; p < degree; ++p) score[slot[p]] = 0.0;
     if (best < 0.0 && size_[old] > 1) {
       dest = -1;
       to_score = to_vol = 0.0;
@@ -256,8 +267,9 @@ class Mover {
   // since the last visit stays below the margin found then.
   bool idle(i32 i) const {
     if (!(margin_[i] > 0.0)) return false;
-    const double drift = std::min(degree_[i], changed_[i]);
-    return 2.0 * up(up(drift * total_) + up(degree_[i] * up(moved_ - at_[i]))) < margin_[i];
+    const double volume = vol(label_[i]) - at_[i] + moved_;
+    const double change = up(up(changed_[i] * total_) + up(degree_[i] * up(volume)));
+    return change < margin_[i];
   }
 
   i64 sweep(const i32* order) {
@@ -279,7 +291,7 @@ class Mover {
           again = true;
         } else {
           margin_[i] = c.margin;
-          at_[i] = moved_;
+          at_[i] = vol(label_[i]);
           changed_[i] = 0.0;
         }
       }
@@ -307,9 +319,11 @@ class Mover {
     if (!size_[dest]) --vacant_;
     label_[i] = static_cast<u16>(dest);
     margin_[i] = 0.0;
-    moved_ = up(moved_ + di);
+
     vol(old) -= di;
     vol(dest) += di;
+    high_[dest] = std::max(high_[dest], vol(dest));
+    moved_ = std::max(moved_, high_[old] - vol(old));
     ++size_[dest];
     if (!--size_[old]) {
       free_[vacant_++] = old;
@@ -321,7 +335,7 @@ class Mover {
     i32* joins = own_.slot.data();
     for (i64 p = 0; p < degree; ++p) {
       const i32 j = col[p];
-      changed_[j] += w[p];
+      changed_[j] += static_cast<double>((label_[j] != dest) + (label_[j] == old)) * w[p];
       joins[p] = static_cast<i32>(!queued_[j]) & static_cast<i32>(label_[j] != dest);
       queued_[j] |= static_cast<u8>(joins[p]);
     }
@@ -346,7 +360,7 @@ class Mover {
   void grow() {
     const std::size_t n = static_cast<std::size_t>(n_);
     if (size_.size() >= n) return;
-    for (auto* x : {&margin_, &changed_, &at_}) x->resize(n);
+    for (auto* x : {&margin_, &changed_, &at_, &high_}) x->resize(n);
     vol_.resize(n + kLanes);
     label_.resize(n);
     size_.resize(n);
@@ -360,7 +374,7 @@ class Mover {
   const double* degree_ = nullptr;
   double total_ = 0.0, moved_ = 0.0;
   i64 n_ = 0, vacant_ = 0, ring_ = 0, tail_ = 0;
-  std::vector<double> vol_, margin_, changed_, at_;
+  std::vector<double> vol_, margin_, changed_, at_, high_;
   std::vector<u16> label_, free_;
   std::vector<i32> size_, queue_;
   std::vector<u8> queued_;
@@ -373,7 +387,8 @@ struct Desk {
   std::vector<i32> local;  // place inside the current vertex set, else -1
   std::vector<double> degree, total;
   std::vector<i32> visit, last, groups;
-  std::vector<u8> seen, fresh;
+  std::vector<u32> stamp;
+  u32 epoch = 0;
   Labels z;
   Mover mover;
 };
@@ -464,49 +479,48 @@ inline OwnedCsr contract(const Csr& g, const Labels& z, Workshop& shop) {
   // entries than its sites have contacts.
   Pool::instance().run(k, threads, [&](i64 q, int slot) {
     Desk& s = shop.desk(slot);
-    if (s.seen.size() < static_cast<std::size_t>(g.n)) s.seen.assign(static_cast<std::size_t>(g.n), 0);
+    // The groups of newly encountered sites, in order. Only their last
+    // occurrences determine the order of the quotient row.
+    if (s.stamp.size() < static_cast<std::size_t>(g.n)) {
+      s.stamp.resize(g.n, 0);
+      s.groups.resize(g.n + 1);
+    }
+    if (!++s.epoch) {
+      std::fill(s.stamp.begin(), s.stamp.end(), 0);
+      ++s.epoch;
+    }
     if (s.total.size() < static_cast<std::size_t>(k)) {
-      s.total.assign(static_cast<std::size_t>(k), 0.0);
-      s.last.resize(static_cast<std::size_t>(k));
-      s.groups.resize(static_cast<std::size_t>(k) + 1);
+      s.total.resize(k, 0.0);
+      s.last.resize(k);
     }
     const i32 c = order[static_cast<std::size_t>(q)];
-    i32 *groups = s.groups.data(), *last = s.last.data();
-    double* total = s.total.data();
-    u8* seen = s.seen.data();
-    i64 count = 0;
-    i32 sites = 0;
-    auto each = [&](auto&& f) {
-      for (i64 t = 0; t < m.size(c); ++t) {
-        const i32 i = m.begin(c)[t];
-        f(g.ptr[i], g.ptr[i + 1]);
-      }
-    };
-    each([&](i64 begin, i64 end) {
-      s.fresh.resize(std::max(s.fresh.size(), static_cast<std::size_t>(end - begin)));
-      u8* fresh = s.fresh.data();
-      for (i64 p = begin; p < end; ++p) {
-        const i32 j = g.col[p], h = z[static_cast<std::size_t>(j)];
-        fresh[p - begin] = static_cast<u8>((total[h] == 0.0) * 2 + !seen[j]);
-        seen[j] = 1;
+    const u32 now = s.epoch;
+    u32* __restrict stamp = s.stamp.data();
+    i32* __restrict groups = s.groups.data();
+    i32* __restrict last = s.last.data();
+    double* __restrict total = s.total.data();
+    i32 met = 0;
+    for (i64 t = 0; t < m.size(c); ++t) {
+      const i32 i = m.begin(c)[t];
+      for (i64 p = g.ptr[i]; p < g.ptr[i + 1]; ++p) {
+        const i32 j = g.col[p], h = z[j];
+        const bool first = stamp[j] != now;
+        stamp[j] = now;
         total[h] += g.w[p];
+        groups[met] = h;
+        if (first) last[h] = met++;
       }
-      for (i64 p = begin; p < end; ++p) {
-        const i32 h = z[g.col[p]];
-        groups[count] = h;
-        count += fresh[p - begin] >> 1;
-        if (fresh[p - begin] & 1) last[h] = ++sites;
-      }
-    });
-    each([&](i64 begin, i64 end) {
-      for (i64 p = begin; p < end; ++p) seen[g.col[p]] = 0;
-    });
-    std::sort(groups, groups + count, [&](i32 a, i32 b) { return last[a] < last[b]; });
+    }
     const auto [col, w] = shop.row(c);
-    for (i64 t = 0; t < count; ++t) {
-      col[t] = static_cast<u16>(groups[t]);
-      w[t] = total[groups[t]];
-      total[groups[t]] = 0.0;
+    i64 count = 0;
+    for (i32 t = 0; t < met; ++t) {
+      const i32 h = groups[t];
+      col[count] = static_cast<u16>(h);
+      w[count] = total[h];
+      if (last[h] == t) {
+        ++count;
+        total[h] = 0.0;
+      }
     }
     out.ptr[c + 1] = count;
   });
@@ -547,7 +561,22 @@ struct Memo {
   }
 };
 
-struct Weighted {  // a mesh with its exact volumes and visiting order
+struct Weighted {
+  // This certificate belongs to this exact, immutable weighted mesh.
+  mutable Labels fixed;
+  static bool same(const Labels& a, const Labels& b) {
+    if (a.size() != b.size()) return false;
+    if (a == b) return true;
+    Labels first(a.size(), -1), second(a.size(), -1);
+    for (std::size_t i = 0; i < a.size(); ++i) {
+      if (first[a[i]] < 0 && second[b[i]] < 0) {
+        first[a[i]] = b[i];
+        second[b[i]] = a[i];
+      } else if (first[a[i]] != b[i] || second[b[i]] != a[i]) return false;
+    }
+    return true;
+  }
+  // a mesh with its exact volumes and visiting order
   Csr g;
   std::vector<double> degree;
   std::vector<i32> order;
@@ -569,8 +598,14 @@ inline Labels relax(const Weighted& m, const Labels* labels, bool tidy, Workshop
     z.resize(static_cast<std::size_t>(m.g.n));
     std::iota(z.begin(), z.end(), 0);
   }
+  // A no-move sweep is independent of the spelling of community ids.
+  const bool same = labels && Weighted::same(m.fixed, z);
+  if (same) return tidy ? z : m.fixed;
   const i64 moves = shop.mover.run(m.g, m.degree.data(), m.total, m.order.data(), z.data(), labels != nullptr, shop.threads);
-  return tidy && !moves ? z : components(m.g, z, shop.threads);
+  Labels result = tidy && !moves ? z : components(m.g, z, shop.threads);
+  // The component pass can split a label and invalidate the fixed point.
+  if (Weighted::same(result, z)) m.fixed = result;
+  return result;
 }
 
 // Moves from singletons that never leave their parent. Until the last line a

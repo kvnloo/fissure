@@ -3,6 +3,7 @@
 #pragma once
 #include "moving.hpp"
 #include "spectrum.hpp"
+#include "gpu.hpp"
 
 namespace fissure {
 
@@ -15,7 +16,7 @@ enum class Rule { kModularity, kInformation };
 class Sweep {
  public:
   // Returns the length of the best prefix of `order`, zero when none pays.
-  i64 run(const Csr& a, const double* degree, double total, Rule rule, int threads, std::vector<i32>& order) {
+  i64 run(const Csr& a, const double* degree, double total, Rule rule, int threads, std::vector<i32>& order, bool device = false) {
     a_ = a;
     n_ = a.n;
     blocks_ = (n_ + kRows - 1) / kRows;
@@ -33,6 +34,39 @@ class Sweep {
     sums_[1].resize(static_cast<std::size_t>(blocks_));
     order.resize(n);
     i64 end = 0;
+    if (device && n_ >= 4096 && basis_ == kBasis) {
+      if (Gpu* gpu = Gpu::get()) {
+        double volume = 0.0, norm = 0.0;
+        bool valid = false;
+        Pool::instance().team(threads, [&](int rank, int size, Barrier& barrier) {
+          const auto [lo, hi] = share(load_, rank, size);
+          Member me{rank, lo, hi, barrier};
+          double a = 0.0, b = 0.0;
+          bool ok = prepare(me, degree, total, rule, a, b);
+          if (!rank) {
+            valid = ok;
+            volume = a;
+            norm = b;
+          }
+        });
+        if (!valid) return 0;
+        bool remote = false;
+        std::vector<double> other(static_cast<std::size_t>(n_));
+        try {
+          remote = device_mode(*gpu, norm, other.data());
+        } catch (const std::bad_alloc&) {
+        }
+        if (remote) std::copy_n(other.data(), n_, mode_.data());
+        Pool::instance().team(threads, [&](int rank, int size, Barrier& barrier) {
+          const auto [lo, hi] = share(load_, rank, size);
+          Member me{rank, lo, hi, barrier};
+          if (!remote) iterate(me, norm);
+          const i64 best = split(me, degree, total, rule, volume, order.data());
+          if (!rank) end = best;
+        });
+        return end;
+      }
+    }
     Pool::instance().team(threads, [&](int rank, int size, Barrier& barrier) {
       const auto [begin, stop] = share(load_, rank, size);
       Member me{rank, begin, stop, barrier};
@@ -305,6 +339,89 @@ class Sweep {
     }
     return end;
   }
+
+  bool device_mode(Gpu& gpu, double norm, double* result) {
+    using Address = detail::Driver::Address;
+    struct Task {
+      int n, stride, blocks, basis;
+      Address ptr, col, w, diag, root, bend, inverse, v, wide, a, b, st, h, mix;
+    } x{};
+    const int m = basis_, keep = m / 2;
+    const i64 n = n_, edges = a_.ptr[n_], rows = (n + 31) / 32 * 32;
+    const i64 length = 4 + 2 * m * m + n + 1 + (edges + 3) / 4 + edges + (m + 6) * rows + 2 * (m + 2) * blocks_;
+    detail::Queue stream(gpu);
+    if (length > memory_) {
+      area_ = detail::Remote(gpu, 8 * length, true);
+      memory_ = length;
+    }
+    auto* host = area_.as<double>();
+    x.n = n;
+    x.stride = rows;
+    x.blocks = blocks_;
+    x.basis = m;
+    i64 filled = 0;
+    auto slot = [&](Address& ptr, i64 size) {
+      auto* ret = host + filled;
+      ptr = area_.at + filled * 8;
+      filled += size;
+      return ret;
+    };
+    double *state = slot(x.st, 4), *h = slot(x.h, m * m), *mix = slot(x.mix, m * m);
+    std::memcpy(slot(x.ptr, n + 1), a_.ptr, 8 * (n + 1));
+    std::memcpy(slot(x.col, (edges + 3) / 4), a_.col, 2 * edges);
+    std::memcpy(slot(x.w, edges), a_.w, 8 * edges);
+    for (auto p : {std::pair{&x.diag, diag_.data()}, {&x.root, root_.data()}, {&x.bend, bend_.data()}, {&x.inverse, inverse_.data()}})
+      std::copy_n(p.second, n, slot(*p.first, rows));
+    std::copy_n(row(0), n, slot(x.v, rows));
+    std::fill_n(state, 4 + 2 * m * m, 0.0);
+    state[1] = 1.0 / norm;
+    Gpu::check(gpu.upload(area_.at, host, 8 * filled, stream));
+    filled += m * rows;
+    slot(x.wide, rows);
+    slot(x.a, (m + 2) * blocks_);
+    slot(x.b, (m + 2) * blocks_);
+    if (filled != length) throw std::logic_error("Unexpected spectral layout.");
+    int have = 0;
+    std::vector<double> small(static_cast<std::size_t>(m * m)), value(static_cast<std::size_t>(m));
+    for (;;) {
+      for (int j = have; j < m; ++j) {
+        void* args[] = {&x, &j};
+        gpu.run(Gpu::kModeScale, stream, x.blocks, 1, 0, args);
+        gpu.run(Gpu::kModeTimes, stream, (x.n + 31) / 32, 1, 0, args);
+        gpu.run(Gpu::kModeOff, stream, x.blocks, 1, 0, args);
+        gpu.run(Gpu::kModeFirst, stream, x.blocks, 1, 0, args);
+        gpu.run(Gpu::kModeLast, stream, x.blocks, 1, 0, args);
+        gpu.run(Gpu::kModeTest, stream, 1, 1, 0, args);
+      }
+      Gpu::check(gpu.download(state, x.st, 8 * (4 + m * m), stream));
+      Gpu::check(gpu.wait(stream));
+      const bool exhausted = state[0] != 0.0;
+      int size = exhausted ? static_cast<int>(state[0]) : m;
+      for (int k = 0; k < size; ++k) std::copy_n(h + k * m, size, small.data() + k * size);
+      symmetric_eigen(small.data(), size, value.data(), mix, 1);
+      const double beta = state[2];
+      const double residual = exhausted ? 0.0 : std::fabs(beta * mix[size - 1]);
+      const bool done = exhausted || residual <= std::sqrt(kEps) * std::max(std::pow(kEps, 2.0 / 3.0), std::fabs(value[0]));
+      int kept = done ? 1 : keep;
+      std::fill_n(h, m * m, 0.0);
+      if (!done)
+        for (int k = 0; k < keep; ++k) {
+          h[k * m + k] = value[k];
+          h[k * m + kept] = h[kept * m + k] = beta * mix[k * size + size - 1];
+        }
+      Gpu::check(gpu.upload(x.h, h, 8 * (m * m + kept * size), stream));
+      void* args[] = {&x, &size, &kept};
+      gpu.run(Gpu::kModeMix, stream, x.blocks, 1, 0, args);
+      if (done) break;
+      have = keep;
+    }
+    Gpu::check(gpu.download(host, x.wide, 8 * n, stream));
+    Gpu::check(gpu.wait(stream));
+    std::copy_n(host, n, result);
+    return true;
+  }
+  detail::Remote area_;
+  i64 memory_ = 0;
 
   Csr a_;
   i64 n_ = 0, blocks_ = 0;

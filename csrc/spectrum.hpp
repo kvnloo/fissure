@@ -373,13 +373,14 @@ inline i64 row_space(double* t, i64 m, i64 d, double least, Buffer<double>& dire
 // load(begin, end, out), without their null directions. Returns their number r.
 // When r < d, `axes` receives r orthonormal directions as columns (d x r).
 template <class Load>
-i64 span(i64 n, i64 d, Load&& load, double* value, Buffer<double>& axes, int threads) {
+i64 span(i64 n, i64 d, Load&& load, double* value, Buffer<double>& axes, int threads, const double* ready = nullptr) {
   const bool tall = n > d;
   const i64 m = tall ? d : n - 1;
   if (m <= 0) return 0;
   Buffer<double> t, gram(m * m);
   if (tall) {
-    add_scatter(n, d, load, gram.data(), threads);
+    if (ready) std::copy_n(ready, d * d, gram.data());
+    else add_scatter(n, d, load, gram.data(), threads);
   } else {
     // Reflect the constant onto the first row, where centred rows leave nothing.
     Buffer<double> x(n * d);

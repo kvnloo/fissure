@@ -5,28 +5,35 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-TARGET = "compute_60"  # the oldest devices the text can still be translated for
 
 
 def main(library):
+    # All operations have a path on the original devices. Integer matrix
+    # instructions are an optional speedup on newer cards.
+    compile_ptx(library, "compute_60", "gpu_kernels.inc")
+    compile_ptx(library, "compute_80", "gpu_matrix.inc", [b"-DFISSURE_MATRIX_PRODUCT"])
+
+
+def compile_ptx(library, target, filename, extra=()):
     rtc = ctypes.CDLL(library)
     source = (HERE / "kernels.cu").read_bytes()
     program = ctypes.c_void_p()
     assert rtc.nvrtcCreateProgram(ctypes.byref(program), source, b"kernels.cu", 0, None, None) == 0
-    options = [f"--gpu-architecture={TARGET}".encode(), b"--std=c++14", b"-default-device"]
+    options = [f"--gpu-architecture={target}".encode(), b"--std=c++14", b"-default-device", *extra]
     status = rtc.nvrtcCompileProgram(program, len(options), (ctypes.c_char_p * len(options))(*options))
     size = ctypes.c_size_t()
     rtc.nvrtcGetProgramLogSize(program, ctypes.byref(size))
     log = ctypes.create_string_buffer(size.value)
     rtc.nvrtcGetProgramLog(program, log)
-    print(log.value.decode().strip())
+    if log.value:
+        print(log.value.decode().strip())
     if status:
         raise SystemExit("The kernels do not compile.")
     rtc.nvrtcGetPTXSize(program, ctypes.byref(size))
     text = ctypes.create_string_buffer(size.value)
     rtc.nvrtcGetPTX(program, text)
     lines = [line for line in text.value.decode().splitlines() if line.strip() and not line.startswith("//")]
-    out = HERE.parent / "csrc" / "gpu_kernels.inc"
+    out = HERE.parent / "csrc" / filename
     pieces, piece, length = [], [], 0
     for line in lines:  # string literals have a limited length
         piece.append(line)

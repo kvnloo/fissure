@@ -34,7 +34,10 @@ def contacts(sites, count, dimension, spread=None):
         idx = np.empty((n, room), np.uint16)
         plain = idx if spread is None else np.empty((n, room), np.uint16)
         radii, dilation = np.empty((n, pilot)), np.empty(1)
-        _native.call("fissure_neighbours", sites.ref, spread, room, pilot, idx, radii, plain, dilation)
+        # Reuse the ordered squared distances while they fit in the space
+        # of two numerical tiles. Wider neighborhoods are remeasured.
+        saved = np.empty((n, room)) if n * room * 8 <= 64 * 1024**2 else None
+        _native.call("fissure_ranked", sites.ref, spread, room, pilot, idx, radii, plain, dilation, saved)
         width, inverse = np.empty(n), np.empty(n)
         population, state = np.empty(n, np.int64), np.empty(n, np.int64)
         _native.call("fissure_balance", idx, radii, n, room, pilot, float(dimension), width, population, inverse, state)
@@ -47,7 +50,7 @@ def contacts(sites, count, dimension, spread=None):
     rho, tau = np.empty(n), np.empty(n)
     _native.call("fissure_shell", sites.ref, plain, room, frozen, rho, tau)
     del plain
-    return _native.Contacts(sites, spread, count, idx, columns, width, population, inverse, state), frozen, rho, tau
+    return _native.Contacts(sites, spread, count, idx, columns, width, population, inverse, state, saved), frozen, rho, tau
 
 
 def query(reference, points, k):

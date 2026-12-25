@@ -484,7 +484,7 @@ def test_v0150_sub_eps_distant_island_no_curvature_crash():
     assert np.sum(nat.labels_[:-12] == island_labels[0]) == 0
 
 
-def test_v0150_mmap_parity_and_low_disk_fallback(tmp_path):
+def test_v0150_mmap_parity_and_low_disk_fallback(tmp_path, monkeypatch):
     """Read-only memory-mapped fits match RAM bit-for-bit and fall back cleanly if temp disk is full."""
     import subprocess
     from fissure._native import _native
@@ -497,6 +497,7 @@ def test_v0150_mmap_parity_and_low_disk_fallback(tmp_path):
     npy = tmp_path / "mapped.npy"
     np.save(npy, X)
     X_mm = np.load(npy, mmap_mode="r")
+    monkeypatch.setattr(_native.RowStore, "capacity", 1 << 16)
     if sys.platform == "linux":
         assert _native.RowStore.mapped(X_mm)
 
@@ -518,3 +519,101 @@ def test_v0150_mmap_parity_and_low_disk_fallback(tmp_path):
         )
         out = subprocess.check_output([sys.executable, "-c", script, str(npy)], text=True).strip()
         assert out == "2"
+
+
+def test_v0160_symmetric_strip_leaving_protects_multi_onehot():
+    """Symmetric two-sided strip-unit leaving unifies multi-column one-hot tables without merging closed lobes.
+
+    Verifies bit-for-bit parity between the native C++20 engine and the Python
+    fallback on multi-column one-hot tables where v0.15.0 falsely split (K > 1)
+    while v0.16.0 returns K = 1.
+    """
+    from fissure._core import Fissure as PythonFissure
+
+    # Multi-column independent one-hot tables (4 cols x 6 cats & 3 cols x 8 cats)
+    # where symmetric two-sided strip-unit leaving merges to K = 1.
+    for n, cols, cats, seed in [(2000, 3, 12, 777001), (2000, 4, 12, 777000)]:
+        rng = np.random.default_rng(seed)
+        z = rng.integers(0, cats, size=(n, cols))
+        X = np.eye(cats, dtype=np.float32)[z].reshape(n, cols * cats)
+        mn = Fissure(device="cpu").fit(X)
+        mp = PythonFissure(device="cpu").fit(X)
+        assert mn.n_clusters_ == 1, f"Expected K=1 for {n}x{cols}x{cats}, got {mn.n_clusters_}"
+        assert mp.n_clusters_ == 1
+        assert np.array_equal(mn.labels_, mp.labels_)
+    # Two-sided guard: unequal 10-group 40D mixture at 4.5 SD stays resolved (would collapse under one-sided leaving).
+    rm = np.random.default_rng(330000 + 2 * 77 + 3000 + 40 + 10)
+    pm = np.array([1.3 ** (-j) for j in range(10)], float)
+    pm /= pm.sum()
+    ym = np.repeat(np.arange(10), np.maximum(8, np.round(pm * 3000)).astype(int))
+    cm = np.linalg.qr(rm.standard_normal((40, 40)))[0][:10] * 4.5 / np.sqrt(2.0)
+    Xm = (rm.standard_normal((len(ym), 40)) + cm[ym]).astype(np.float32)
+    mm = Fissure(device="cpu").fit(Xm)
+    assert mm.n_clusters_ >= 7, f"Two-sided guard collapsed unequal mixture to K={mm.n_clusters_}"
+
+
+
+def test_v0160_td135_single_ulp_scale_invariance():
+    """Exact label invariance between X * 0.1 and X / 10.0 across 12 independent seeds."""
+    for sd in range(12):
+        rng = np.random.default_rng(13500 + sd)
+        X = np.vstack([
+            rng.standard_normal((400, 20)),
+            rng.standard_normal((400, 20)) + np.r_[4.5, np.zeros(19)],
+        ]).astype(np.float64)
+        m1 = Fissure(device="cpu").fit(X * 0.1)
+        m2 = Fissure(device="cpu").fit(X / 10.0)
+        assert m1.n_clusters_ == 2
+        assert np.array_equal(m1.labels_, m2.labels_), f"Single-ULP flip on seed {sd}"
+
+
+def test_v0160_bimodal_1_to_50_mixture_resolved():
+    """A 1:50 imbalanced mixture (5,000 vs 100 rows in 20D) is resolved cleanly with native == Python parity."""
+    from sklearn.metrics import adjusted_rand_score as ARI
+    from fissure._core import Fissure as PythonFissure
+
+    rng = np.random.default_rng(50100)
+    X = np.vstack([
+        rng.standard_normal((5000, 20)),
+        rng.standard_normal((100, 20)) + np.r_[5.5, np.zeros(19)],
+    ]).astype(np.float32)
+    y = np.array([0] * 5000 + [1] * 100)
+    mn = Fissure(device="cpu").fit(X)
+    mp = PythonFissure(device="cpu").fit(X)
+    assert mn.n_clusters_ == 2
+    assert ARI(y, mn.labels_) > 0.92
+    assert np.array_equal(mn.labels_, mp.labels_)
+
+
+def test_v0160_in_core_equals_streamed_order_parity(tmp_path, monkeypatch):
+    """In-core fits match read-only memory-mapped fits bit-for-bit across original, sorted, and shuffled row orders."""
+    from fissure._native import _native
+    monkeypatch.setattr(_native.RowStore, "capacity", 1 << 16)
+    rng = np.random.default_rng(20261225)
+    X = np.vstack([
+        rng.standard_normal((600, 24)),
+        rng.standard_normal((600, 24)) + np.r_[5.0, np.zeros(23)],
+        rng.standard_normal((300, 24)) + np.r_[0.0, 5.0, np.zeros(22)],
+    ]).astype(np.float32)
+
+    m_ram = Fissure(device="cpu").fit(X)
+    assert m_ram.n_clusters_ == 3
+
+    for tag, perm in [
+        ("orig", np.arange(len(X))),
+        ("sorted", np.lexsort(X[:, :4].T[::-1])),
+        ("shuffled", rng.permutation(len(X))),
+    ]:
+        Xp = np.ascontiguousarray(X[perm], dtype=np.float32)
+        fpath = tmp_path / f"parity_{tag}.f32"
+        Xp.tofile(fpath)
+        mm = np.memmap(fpath, dtype=np.float32, mode="r", shape=Xp.shape)
+        if sys.platform == "linux":
+            assert _native.RowStore.mapped(mm)
+        m_mm = Fissure(device="cpu").fit(mm)
+        inv = np.empty_like(perm)
+        inv[perm] = np.arange(len(perm))
+        assert m_mm.n_clusters_ == m_ram.n_clusters_, f"{tag} K mismatch"
+        assert np.array_equal(m_mm.labels_[inv], m_ram.labels_), f"{tag} labels mismatch"
+        assert np.allclose(m_mm.linkage_, m_ram.linkage_, atol=1e-12, rtol=1e-12), f"{tag} linkage mismatch"
+        del mm

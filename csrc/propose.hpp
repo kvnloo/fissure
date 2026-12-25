@@ -20,7 +20,7 @@ inline void to_integers(double* w, i64 count, int threads) {
 // Bipartitions of many groups at once.
 class Splitter {
  public:
-  explicit Splitter(int threads) : sweep_(static_cast<std::size_t>(std::max(1, threads))) {}
+  explicit Splitter(int threads, bool device) : device_(device), sweep_(static_cast<std::size_t>(std::max(1, threads))) {}
 
   // The side to cut off every group that a bipartition improves, or nothing.
   // skip(c) marks groups already known to be whole.
@@ -46,13 +46,14 @@ class Splitter {
       for (i64 t = 0; t < sub.n; ++t) s.degree[static_cast<std::size_t>(t)] = degree[item[t]];
       auto& sweep = sweep_[static_cast<std::size_t>(slot)];
       if (!sweep) sweep = std::make_unique<Sweep>();
-      const i64 end = sweep->run(sub, s.degree.data(), total, rule, team, s.visit);
+      const i64 end = sweep->run(sub, s.degree.data(), total, rule, team, s.visit, device_);
       for (i64 t = 0; t < end; ++t) side[static_cast<std::size_t>(c)].push_back(item[s.visit[static_cast<std::size_t>(t)]]);
     });
     return side;
   }
 
  private:
+  bool device_;
   std::vector<std::unique_ptr<Sweep>> sweep_;
 };
 
@@ -67,10 +68,10 @@ inline i32 cut_off(const std::vector<std::vector<i32>>& side, Labels& z) {
 }
 
 // Fixed point of both block moves and spectral bipartitions.
-inline Labels tile(const Csr& mesh, int threads) {
+inline Labels tile(const Csr& mesh, int threads, bool device) {
   const Weighted base(mesh, threads);
   Workshop shop(mesh.n, threads);
-  Splitter splitter(threads);
+  Splitter splitter(threads, device);
   Memo pieces, whole;
   Labels z = multilevel(base, nullptr, true, pieces, shop);
   for (bool tidy = true;; tidy = false) {
@@ -87,7 +88,7 @@ inline Labels tile(const Csr& mesh, int threads) {
 }
 
 // Labels numbered by smallest member. `state` separates pilot supports.
-inline Labels propose(const Csr& g, const i64* state, int threads) {
+inline Labels propose(const Csr& g, const i64* state, int threads, bool device = false) {
   const i64 n = g.n;
   std::vector<double> degree(static_cast<std::size_t>(n));
   row_sums(g, degree.data(), threads);
@@ -115,7 +116,7 @@ inline Labels propose(const Csr& g, const i64* state, int threads) {
       });
       Pool::instance().run(members.count(), threads, [&](i64 q, int) {
         const std::size_t c = static_cast<std::size_t>(order[static_cast<std::size_t>(q)]);
-        local[c] = part[c].n == 1 ? Labels{0} : tile(part[c], threads);
+        local[c] = part[c].n == 1 ? Labels{0} : tile(part[c], threads, device);
       });
     }
     i32 offset = 0;
@@ -129,7 +130,7 @@ inline Labels propose(const Csr& g, const i64* state, int threads) {
   // Split each connected piece until no conditional split pays for its cut.
   labels = components(g, labels, threads);
   Workshop shop(n, threads);
-  Splitter splitter(threads);
+  Splitter splitter(threads, device);
   std::vector<u8> open(static_cast<std::size_t>(label_count(labels)), 1);
   for (;;) {
     const Members members(labels.data(), n, label_count(labels));

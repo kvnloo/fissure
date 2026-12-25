@@ -15,10 +15,11 @@ namespace fissure {
 
 struct Arrangement {
   i64 n = 0, k = 0;
+  double uncertainty = 0.0;
   Buffer<i64> start;       // sites of every proposal
   Buffer<i64> ptr;
   Buffer<u16> col;
-  Buffer<double> energy;
+  Buffer<double> energy, contact_area;
   Buffer<double> v;
   // Sums of the contacts of every site with every proposal it touches.
   Buffer<i64> near;
@@ -47,6 +48,7 @@ struct Arrangement {
       ptr[t + 1] = ptr[t] + g.ptr[from[t] + 1] - g.ptr[from[t]];
     }
     col.reset(std::max<i64>(1, ptr[n]));
+    contact_area.reset(std::max<i64>(1, ptr[n]));
     energy.reset(std::max<i64>(1, ptr[n]));
     std::vector<u16> home(static_cast<std::size_t>(n));
     for (i64 b = 0; b < k; ++b) {
@@ -84,10 +86,14 @@ struct Arrangement {
           if (home[col[p]] != last) block[++at] = static_cast<u16>(last = home[col[p]]);
           weight[at] += e * s;
           heat[at] += e;
-          area[at] += e * std::sqrt(s);
+          contact_area[p] = e * std::sqrt(s);
+          area[at] += contact_area[p];
         }
       }
     });
+    double total_area = 0.0;
+    for (i64 j = 0; j < near[n]; ++j) total_area += area[j];
+    uncertainty = 4.0 * kEps * (ptr[n] + 4 * n + 16) * total_area;
     flow.assign(static_cast<std::size_t>(k * k), 0.0);
     parallel_for(k, 1, threads, [&](i64 a, i64 b, int) {
       for (i64 t = start[a]; t < start[b]; ++t) {
@@ -108,7 +114,10 @@ struct PairGeometry {
 
 class Pair {
  public:
-  explicit Pair(const Arrangement& g, DeviceSystem* device = nullptr) : device_(device), g_(g), wide_(g.n), rank_(g.n), side_(static_cast<std::size_t>(g.k), 0) { rank_.fill(-1); }
+  explicit Pair(const Arrangement& g, DeviceSystem* device = nullptr)
+      : device_(device), g_(g), wide_(g.n), rank_(g.n), side_(static_cast<std::size_t>(g.k), 0) {
+    rank_.fill(-1);
+  }
 
   // Everything about one pair happens in one session of one team. Sums run
   // over fixed segments of rows and are added in order by every member, so no
@@ -133,22 +142,43 @@ class Pair {
   }
 
  private:
+  friend class Solver;
+  friend class DeviceSystem;
   PairGeometry measure(int threads) {
+    PairGeometry out = setup(threads);
+    // No helper needs to spin on a barrier during a device solve. All are
+    // free to serve other graphs. The continuation can take a new team:
+    // its reduction order depends only on the segments, never the workers.
+    if (submit_) {
+      out.residual = device_->solve(n_, pieces_, segment_, conductance_, tolerance_, null_column_, heat_, rho_, coarse_, root_.data(),
+                                    inverse_.data(), column_.data(), p_.data(), r_.data(), wide_.data(), x_.data());
+    }
+    return finish(threads, out);
+  }
+  PairGeometry setup(int threads) {
     PairGeometry out{};
     lost_ = false;
-    failure_ = nullptr;
+    submit_ = false;
     Pool::instance().team(threads, [&](int rank, int size, Barrier& barrier) {
       const auto [begin, end] = share(load_, rank, size);
       const Member me{rank, begin, end, barrier};
       const double mass = gather(me);
       const double value = solve(me);
-      if (lost_) return;
-      const double perimeter = contour(me, mass, 1.0 + value);
-      if (!rank) out = {value, conductance_, perimeter, mass};
+      if (!rank) out = {value, conductance_, 0.0, mass};
     });
-    std::fill(side_.begin(), side_.end(), u8{0});
-    if (failure_) std::rethrow_exception(failure_);
     if (lost_) throw std::domain_error("The connected diffusion operator lost positive curvature.");
+    return out;
+  }
+  PairGeometry finish(int threads, PairGeometry out) {
+    Pool::instance().team(threads, [&](int rank, int size, Barrier& barrier) {
+      const auto [begin, end] = share(load_, rank, size);
+      const Member me{rank, begin, end, barrier};
+      voltage(me);
+      const double perimeter = contour(me, out.mass, 1.0 + out.residual);
+      if (!rank) out.perimeter = perimeter;
+    });
+    if (error_) std::rethrow_exception(error_);
+    std::fill(side_.begin(), side_.end(), u8{0});
     return out;
   }
 
@@ -395,19 +425,14 @@ class Pair {
     const bool on_device = rr > tolerance && device_ && device_->fits(pieces_, static_cast<i64>(segment_.size()), load_.back());
     if (on_device) {
       if (!me.rank) {
-        try {
-          answer_ = device_->solve(n_, pieces_, segment_, conductance_, tolerance, null_column, heat, rho,
-                                   coarse_, root, inverse, column, p, r, wide, x);
-        } catch (...) {
-          failure_ = std::current_exception();
-          lost_ = true;
-        }
+        submit_ = true;
+        tolerance_ = tolerance;
+        null_column_ = null_column;
+        rho_ = rho;
       }
-      me.barrier.wait();
-      if (lost_) return 0.0;
-      value = answer_;
+      return 0.0;
     }
-    while (!on_device && rr > tolerance) {
+    while (rr > tolerance) {
       each(me, [&](const Segment& e, i64 q) {
         for (i64 i = e.lo; i < e.hi; ++i) {
           const i64 at = g_.ptr[e.base + i];
@@ -444,6 +469,13 @@ class Pair {
       advance(energy / rho, drift);
       rho = energy;
     }
+    return value;
+  }
+
+  void voltage(const Member& me) {
+    double* wide = wide_.data();
+    double* x = x_.data();
+    const double* inverse = inverse_.data();
     // Voltages in units of 1 / C; one global constant is free.
     each(me, [&](const Segment& e, i64 q) {
       double jump = 0.0;
@@ -461,12 +493,95 @@ class Pair {
       for (i64 i = e.lo; i < e.hi; ++i) x[i] += 1.0 - jump;
     });
     me.barrier.wait();
-    return value;
   }
 
   // Unit injection has contrast F across each voltage level. F^2 times the
   // squared correlation with the original indicator discounts a small spurious
   // contour; the input boundary, where both are one, joins the minimisation.
+  // At a single level t the reference's nonnegative decomposition has
+  // four terms. Compute the three local terms in their prescribed orders.
+  // The fourth arrives as an unordered list of straddling edges.
+  double exact_level(i64 t) {
+    const i64 q = t / kSpan, lo = q * kSpan, hi = std::min(n_, lo + kSpan);
+    double inner = 0.0, tail = 0.0, head = 0.0;
+    for (i64 i = lo; i <= t; ++i) {
+      const i64 u = site_of(i);
+      double row = 0.0;
+      for (i64 p = g_.ptr[u]; p < g_.ptr[u + 1]; ++p) {
+        const i64 j = rank_[g_.col[p]];
+        if (j <= t) continue;
+        if (j < hi) inner += g_.contact_area[p];
+        else row += g_.contact_area[p];
+      }
+      tail += row;
+    }
+    for (i64 i = hi; i-- > t + 1;) {
+      const i64 u = site_of(i);
+      double row = 0.0;
+      for (i64 p = g_.ptr[u]; p < g_.ptr[u + 1]; ++p) {
+        const i64 j = rank_[g_.col[p]];
+        if (j >= 0 && j < lo) row += g_.contact_area[p];
+      }
+      head += row;
+    }
+    std::sort(across_.begin(), across_.end());
+    for (u64 key : across_) {
+      const i64 a = (key >> 32) / kSpan, p = static_cast<u32>(key);
+      const i64 b = rank_[g_.col[p]] / kSpan;
+      between_[a * spans_ + b] += g_.contact_area[p];
+    }
+    double over = 0.0;
+    for (i64 a = 0; a < q; ++a) {
+      double beyond = 0.0;
+      for (i64 b = spans_; b-- > q + 1;) beyond += between_[a * spans_ + b];
+      over += beyond;
+    }
+    return ((inner + tail) + head) + over;
+  }
+
+  // For a symmetric graph the signed flux leaving a prefix equals its cut
+  // area. Both sums see at most E+4n+16 additions along any path. In
+  // binary64 their errors are each <= D*epsilon times the absolute mass,
+  // with D below 2^33. Twice the combined error also covers rounding of
+  // that mass and of the two endpoints. Use this only for exclusion.
+  bool focus(const double* level, const double* charge, const double* weight, double mass, double resistance) {
+    if (!std::isnormal(g_.uncertainty)) return false;
+    if (!device_->flux(g_, n_, rank_.data(), s_.data(), -1, across_)) return false;
+    double* suffix = column_.data();
+    double back = 0.0;
+    for (i64 t = n_ - 1; t-- > 0;) suffix[t] = back += weight[t + 1];
+    double carried = 0.0, transported = 0.0, prefix = 0.0, area = 0.0, upper = cut_;
+    for (i64 t = 0; t + 1 < n_; ++t) {
+      area += s_[t];
+      carried += charge[t];
+      prefix += weight[t];
+      const double width = level[t + 1] - level[t], square = carried * carried;
+      transported += square * width;
+      const double alignment = square * square * mass / (suffix[t] / (1.0 + suffix[t] / prefix));
+      inverse_[t] = kInf;
+      if (width > 0.0 && alignment > 0.0) {
+        x_[t] = alignment;
+        upper = std::min(upper, (area + g_.uncertainty) / alignment);
+        inverse_[t] = std::max(0.0, area - g_.uncertainty) / alignment;
+      }
+    }
+    i64 selected = -1;
+    for (i64 t = 0; t + 1 < n_; ++t)
+      if (inverse_[t] < cut_ && inverse_[t] <= upper) {
+        if (selected >= 0) return false;
+        selected = t;
+      }
+    double best = cut_;
+    if (selected >= 0) {
+      const i64 lo = selected / kSpan * kSpan;
+      across_.clear();
+      if (lo && lo + kSpan < n_ && !device_->flux(g_, n_, rank_.data(), nullptr, static_cast<int>(lo), across_)) return false;
+      best = std::min(best, exact_level(selected) / x_[selected]);
+    }
+    focused_ = best / (transported / resistance);
+    return true;
+  }
+
   double contour(const Member& me, double mass, double resistance) {
     if (!me.rank) {
       spans_ = (n_ + kSpan - 1) / kSpan;
@@ -498,13 +613,30 @@ class Pair {
       }
     });
     me.barrier.wait();
-    for (i64 q; (q = next_.fetch_add(1, std::memory_order_relaxed)) < spans_;) span(q);
+    if (!me.rank) {
+      focused_ok_ = remote_ = false;
+      error_ = nullptr;
+      if (device_ && !alone_ && load_.back() >= kRows * kRows * 4) {
+        try {
+          focused_ok_ = focus(level, charge, weight, mass, resistance);
+          if (focused_ok_) remote_ = true;
+          else remote_ = device_->cuts(g_, n_, rank_.data(), s_.data(), between_.data());
+        } catch (const std::bad_alloc&) {
+        } catch (...) {
+          error_ = std::current_exception();
+        }
+      }
+    }
+    me.barrier.wait();
+    if (!remote_)
+      for (i64 q; (q = next_.fetch_add(1, std::memory_order_relaxed)) < spans_;) span(q);
     me.barrier.wait();
     each(me, [&](const Segment& e, i64) {
       for (i64 row = e.lo; row < e.hi; ++row) rank_[e.base + row] = -1;
     });
     me.barrier.wait();
     if (me.rank) return 0.0;
+    if (focused_ok_) return focused_;
 
     // Contacts from spans before q to spans after q. The ground comes before all.
     std::vector<double> over(static_cast<std::size_t>(spans_), 0.0);
@@ -581,9 +713,16 @@ class Pair {
   i32& site_of(i64 rank) { return order_[static_cast<std::size_t>(rank)].second; }
 
   static constexpr i64 kSpan = 256;
+  bool focused_ok_ = false;
+  double focused_ = 0.0;
+  std::vector<u64> across_;
+  bool remote_ = false;
+  std::exception_ptr error_;
+  std::vector<double> trial_;
   DeviceSystem* device_;
-  std::exception_ptr failure_;
-  double answer_ = 0.0;
+  bool submit_ = false;
+  double tolerance_ = 0.0, rho_ = 0.0;
+  std::array<double, 2> null_column_{};
   const Arrangement& g_;
   Buffer<double> wide_;  // the only vectors indexed by site
   Buffer<i32> rank_;
@@ -620,6 +759,34 @@ class Solver {
   // Pair q has the blocks start[2q] to start[2q + 1] on its left, those up to
   // start[2q + 2] on its right.
   void pairs(i64 count, const i64* start, const i32* blocks, double* out, int threads) {
+    const int width = static_cast<int>(std::min<i64>(count, DeviceSystem::kWave));
+    if (width > 1 && device_ && device_->reserve(width)) {
+      if (static_cast<int>(pair_.size()) < width) pair_.resize(width);
+      Pair* batch[DeviceSystem::kWave];
+      PairGeometry value[DeviceSystem::kWave];
+      for (int i = 0; i < width; ++i) {
+        if (!pair_[i]) pair_[i] = std::make_unique<Pair>(graph_, device_.get());
+        batch[i] = pair_[i].get();
+      }
+      for (i64 base = 0; base < count; base += width) {
+        const int have = static_cast<int>(std::min<i64>(width, count - base));
+        const int helpers = std::max(1, threads / have);
+        parallel_for(have, 1, threads, [&](i64 i, i64, int) {
+          const i64* a = start + 2 * (base + i);
+          Pair& b = *batch[i];
+          b.plan(blocks + a[0], a[1] - a[0], blocks + a[1], a[2] - a[1]);
+          b.alone_ = false;
+          value[i] = b.setup(helpers);
+        });
+        device_->many(batch, have, value);
+        parallel_for(have, 1, threads, [&](i64 i, i64, int) {
+          const PairGeometry r = batch[i]->finish(helpers, value[i]);
+          const double result[4] = {r.residual, r.conductance, r.perimeter, r.mass};
+          std::copy_n(result, 4, out + 4 * (base + i));
+        });
+      }
+      return;
+    }
     each(count, 2, start, blocks, out, threads, [&](Pair& pair, i64 q, int team) {
       const i64 *a = start + 2 * q;
       return pair.evaluate(blocks + a[0], a[1] - a[0], blocks + a[1], a[2] - a[1], team);

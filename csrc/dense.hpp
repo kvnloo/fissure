@@ -74,57 +74,58 @@ template <int R, int C>
 inline void scatter_tile(const double* a, i64 m, i64 d, double* out, i64 wide, i64 row, i64 col) {
   vdouble sums[R][C];
 #pragma GCC unroll 8
-  for (int r=0;r<R;++r) {
+  for (int r = 0; r < R; ++r) {
 #pragma GCC unroll 4
-    for (int c=0;c<C;++c) sums[r][c]=*reinterpret_cast<const vdoubleu*>(out+(row+r)*wide+col+c*kNative);
+    for (int c = 0; c < C; ++c) sums[r][c] = *reinterpret_cast<const vdoubleu*>(out + (row + r) * wide + col + c * kNative);
   }
-  for (i64 t=0;t<m;++t,a+=d) {
+  for (i64 t = 0; t < m; ++t, a += d) {
     vdouble right[C];
 #pragma GCC unroll 4
-    for (int c=0;c<C;++c) right[c]=*reinterpret_cast<const vdoubleu*>(a+col+c*kNative);
+    for (int c = 0; c < C; ++c) right[c] = *reinterpret_cast<const vdoubleu*>(a + col + c * kNative);
 #pragma GCC unroll 8
-    for (int r=0;r<R;++r) {
-      const auto left=vsplat(a[row+r]);
+    for (int r = 0; r < R; ++r) {
+      const auto left = vsplat(a[row + r]);
 #pragma GCC unroll 4
-      for (int c=0;c<C;++c) sums[r][c]=vfused(left,right[c],sums[r][c]);
+      for (int c = 0; c < C; ++c) sums[r][c] = vfused(left, right[c], sums[r][c]);
     }
   }
 #pragma GCC unroll 8
-  for (int r=0;r<R;++r) {
+  for (int r = 0; r < R; ++r) {
 #pragma GCC unroll 4
-    for (int c=0;c<C;++c) *reinterpret_cast<vdoubleu*>(out+(row+r)*wide+col+c*kNative)=sums[r][c];
+    for (int c = 0; c < C; ++c) *reinterpret_cast<vdoubleu*>(out + (row + r) * wide + col + c * kNative) = sums[r][c];
   }
 }
-} // namespace detail
+}  // namespace detail
 
 template <class Load>
 void add_scatter(i64 n, i64 d, Load&& load, double* s, int threads, i64 effort = 0) {
   // Even an entirely cached pool must mirror its upper triangle. The
   // rounded weighted outer products need not be symmetric bit for bit.
   if (!d) return;
-  constexpr i64 strips=kStrip, vectors=2, columns=vectors*kNative;
-  static_assert(columns%strips==0);
-  const i64 wide=(d+columns-1)/columns*columns;
-  const i64 rows=std::min(n,4*tile_rows(d));
+  constexpr i64 strips = kStrip, vectors = 2, columns = vectors * kNative;
+  static_assert(columns % strips == 0);
+  const i64 wide = (d + columns - 1) / columns * columns;
+  const i64 rows = std::min(n, 4 * tile_rows(d));
   // A final SIMD load may cross the end of a row; those lanes always
   // lie outside the requested columns and are never returned.
-  Buffer<double> x(rows*d+columns),out(wide*wide);
-  for(i64 i=0;i<d;++i) std::copy(s+i*d+i,s+i*d+d,out.data()+i*wide+i);
-  std::vector<std::pair<i64,i64>> work;
-  for(i64 i=0;i<d;i+=strips) {
-    for(i64 j=i/columns*columns;j<d;j+=columns) work.emplace_back(i,j);
+  Buffer<double> x(rows * d + columns), out(wide * wide);
+  for (i64 i = 0; i < d; ++i) std::copy(s + i * d + i, s + i * d + d, out.data() + i * wide + i);
+  std::vector<std::pair<i64, i64>> work;
+  for (i64 i = 0; i < d; i += strips) {
+    for (i64 j = i / columns * columns; j < d; j += columns) work.emplace_back(i, j);
   }
-  for(i64 start=0;start<n;start+=rows) {
-    const i64 m=std::min(n-start,rows);
-    parallel_for(m,std::max<i64>(1,65536/std::max({i64{1},d,effort})),threads,
-                 [&](i64 a,i64 b,int){ load(start+a,start+b,x.data()+a*d); });
-    const int team=threads_for(m*d*d/2,1<<18,threads);
-    Pool::instance().run(static_cast<i64>(work.size()),team,[&](i64 q,int){
-      const auto [i,j]=work[static_cast<std::size_t>(q)];
-      detail::scatter_tile<strips,vectors>(x.data(),m,d,out.data(),wide,i,j);
+  for (i64 start = 0; start < n; start += rows) {
+    const i64 m = std::min(n - start, rows);
+    parallel_for(m, std::max<i64>(1, 65536 / std::max({i64{1}, d, effort})), threads,
+                 [&](i64 a, i64 b, int) { load(start + a, start + b, x.data() + a * d); });
+    const int team = threads_for(m * d * d / 2, 1 << 18, threads);
+    Pool::instance().run(static_cast<i64>(work.size()), team, [&](i64 q, int) {
+      const auto [i, j] = work[static_cast<std::size_t>(q)];
+      detail::scatter_tile<strips, vectors>(x.data(), m, d, out.data(), wide, i, j);
     });
   }
-  for(i64 i=0;i<d;++i) for(i64 j=i;j<d;++j) s[i*d+j]=s[j*d+i]=out[i*wide+j];
+  for (i64 i = 0; i < d; ++i)
+    for (i64 j = i; j < d; ++j) s[i * d + j] = s[j * d + i] = out[i * wide + j];
 }
 // The right-hand factor of x (m x d) @ w (d x p), packed once for all callers.
 class RightFactor {
@@ -133,6 +134,12 @@ class RightFactor {
     parallel_for(blocks_, 1, threads_for(d * p, i64{1} << 15, threads), [&](i64 a, i64 b, int) {
       for (i64 q = a; q < b; ++q) detail::pack(w, d_, p_, q * kBlock, pack_.data() + q * d_ * kBlock);
     });
+  }
+  // Right factor, expanded once when sending a metric to a device.
+  void write(double* out) const {
+    for (i64 h = 0; h < d_; ++h) {
+      for (i64 j = 0; j < p_; ++j) out[h * p_ + j] = pack_[(j / kBlock * d_ + h) * kBlock + j % kBlock];
+    }
   }
   void multiply(const double* x, i64 m, double* out) const {
     std::vector<double> strip(static_cast<std::size_t>(d_ * kStrip));
@@ -262,6 +269,22 @@ class Factor {
     valid_ = true;
   }
   bool valid() const { return valid_; }
+
+  // Inverse diagonal panels, with the strict lower panels above them
+  // in this row-vector layout. Preserve all coefficient bits, including
+  // padding in the last panel.
+  i64 width() const { return panels_ * kPanel; }
+  void write(double* out) const {
+    static_assert(kPanel == 24);
+    std::fill_n(out, width() * width(), 0.0);
+    for (i64 p = 0; p < panels_; ++p) {
+      for (i64 b = 0; b < kPanel; b += kBlock) {
+        for (i64 h = 0; h < (p + 1) * kPanel; ++h) {
+          std::copy_n(at(p, b) + h * kBlock, kBlock, out + h * width() + p * kPanel + b);
+        }
+      }
+    }
+  }
 
   // x <- x L^-T for m rows of length d: then |x|^2 is the old x A^-1 x^T.
   void solve(double* x, i64 m) const {

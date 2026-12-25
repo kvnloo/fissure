@@ -142,13 +142,13 @@ inline void canonical_order(const Source& s, u32* order, u8* repeated, int threa
       for (i64 i = a; i < b; ++i) {
         load_normalized(part, i, x.data());
         const double r = squared_norm(x.data(), d);
-        if (pages) radius[first+i] = r;
-        key[first+i] = (static_cast<u64>(r * scale) << bits) | static_cast<u64>(first+i);
+        if (pages) radius[first + i] = r;
+        key[first + i] = (static_cast<u64>(r * scale) << bits) | static_cast<u64>(first + i);
       }
     });
   };
-  if (pages) pages->original(s,measure);
-  else measure(s,0);
+  if (pages) pages->original(s, measure);
+  else measure(s, 0);
   radix_sort(key, bits, threads);
   std::vector<std::pair<i64, i64>> runs;  // equal prefixes still to be resolved
   for (i64 i = 0; i < n;) {
@@ -163,16 +163,22 @@ inline void canonical_order(const Source& s, u32* order, u8* repeated, int threa
   }
   key.release();
   std::stable_sort(runs.begin(), runs.end(), [](const auto& a, const auto& b) { return a.second - a.first > b.second - b.first; });
+  if (pages) {
+    Pool::instance().run(static_cast<i64>(runs.size()), threads, [&](i64 q, int) {
+      auto [lo, hi] = runs[static_cast<std::size_t>(q)];
+      std::sort(order + lo, order + hi, [&](u32 a, u32 b) { return radius[a] < radius[b] || (radius[a] == radius[b] && a < b); });
+      for (i64 i = lo + 1; i < hi; ++i) repeated[i] = radius[order[i - 1]] == radius[order[i]];
+    });
+    radius.release();
+    return pages->break_ties(s, order, repeated, threads);
+  }
   Pool::instance().run(static_cast<i64>(runs.size()), threads, [&](i64 q, int) {
     const i64 lo = runs[static_cast<std::size_t>(q)].first, hi = runs[static_cast<std::size_t>(q)].second;
     std::vector<double> x(static_cast<std::size_t>(d)), y(static_cast<std::size_t>(d));
     std::vector<std::pair<double, u32>> item;
     for (i64 t = lo; t < hi; ++t) {
-      if (pages) item.emplace_back(radius[order[t]], order[t]);
-      else {
-        load_normalized(s, order[t], x.data());
-        item.emplace_back(squared_norm(x.data(), d), order[t]);
-      }
+      load_normalized(s, order[t], x.data());
+      item.emplace_back(squared_norm(x.data(), d), order[t]);
     }
     std::sort(item.begin(), item.end());
     for (std::size_t a = 0; a < item.size();) {
@@ -203,8 +209,8 @@ inline void canonical_order(const Source& s, u32* order, u8* repeated, int threa
 // Balanced two-level Voronoi rule. `rows` lists the distinct atoms in
 // canonical order; `pilot` holds h of their positions. Fills `chosen` with the
 // positions of the capacity landmarks, ascending.
-inline void landmarks(const Source& s, const u32* rows, i64 atoms, i64 h, i64 capacity, i64* chosen, int threads,
-                      RowPages* pages = nullptr, const i64* starts = nullptr) {
+inline void landmarks(const Source& s, const u32* rows, i64 atoms, i64 h, i64 capacity, i64* chosen, int threads, RowPages* pages = nullptr,
+                      const i64* starts = nullptr, PilotCover* cover = nullptr) {
   std::vector<i64> pilot(static_cast<std::size_t>(h));
   for (i64 p = 0; p < h; ++p) {
     pilot[static_cast<std::size_t>(p)] = static_cast<i64>(static_cast<unsigned __int128>(2 * p + 1) * static_cast<unsigned __int128>(atoms) / static_cast<unsigned __int128>(2 * h));
@@ -213,21 +219,47 @@ inline void landmarks(const Source& s, const u32* rows, i64 atoms, i64 h, i64 ca
   Buffer<float> value(atoms);
   {
     std::vector<u32> seed, atom;
-    Source ref = select(s, h, [&](i64 p) { return rows[pilot[static_cast<std::size_t>(p)]]; }, seed);
+    Source ref = select(
+        s, h, [&](i64 p) { return rows[pilot[static_cast<std::size_t>(p)]]; }, seed);
     Buffer<u8> copy;
-    if (pages) ref=pages->references(s,seed.data(),h,copy);
-    const bool grouped=pages && ref.device && gpu_pays(static_cast<double>(atoms)*h*s.d);
+    if (pages) ref = pages->selected(s, starts, pilot.data(), h, copy, threads);
+    const bool grouped = ref.device && ref.dtype == kF32 && atoms >= capacity;
     Ranking want;
     want.k = 1;
     auto assign = [&](const Source& query, i64 first) {
-      nearest(ref, query, &want, 1, threads, [&](int, i64 i, const u32* id, const double* d2, i64) {
-        chart[first+i] = static_cast<u16>(id[0]);
-        value[first+i] = static_cast<float>(std::sqrt(d2[0]));
-      },grouped);
+      nearest(
+          ref, query, &want, 1, threads,
+          [&](int, i64 i, const u32* id, const double* d2, i64) {
+            chart[first + i] = static_cast<u16>(id[0]);
+            value[first + i] = static_cast<float>(std::sqrt(d2[0]));
+          },
+          grouped);
     };
-    if (pages) pages->atoms(s,starts,nullptr,atoms,assign);
-    else assign(select(s, atoms, [&](i64 a) { return rows[a]; }, atom),0);
-    if (pages) pages->cover.take(ref,atoms,value.data(),chart);
+    if (pages) {
+      const bool all = s.n == atoms && !starts && s.n > s.d && s.d <= tile_rows(s.d);
+      if (all) pages->gram.reset(s.d * s.d);
+      pages->atoms(s, starts, nullptr, atoms, threads, [&](const Source& part, i64 first) {
+        if (!all) {
+          assign(part, first);
+          return;
+        }
+        Pool::instance().run(2, threads, [&](i64 task, int) {
+          if (!task) assign(part, first);
+          else
+            add_scatter(
+                part.n, part.d,
+                [&](i64 a, i64 b, double* out) {
+                  load_rows(
+                      part, b - a, [&](i64 j) { return a + j; }, out);
+                },
+                pages->gram.data(), threads);
+        });
+      });
+    } else
+      assign(select(
+                 s, atoms, [&](i64 a) { return rows[a]; }, atom),
+             0);
+    if (cover) cover->take(ref, atoms, value.data(), chart);
   }
   for (i64 p : pilot) value[p] = -1.0f;
   // Leverage of each atom in two projectors: one intercept per chart, and the
@@ -284,7 +316,7 @@ inline void landmarks(const Source& s, const u32* rows, i64 atoms, i64 h, i64 ca
   if (seat != seats) throw std::range_error("Lost a quadrature interval to roundoff.");
   std::copy(pilot.begin(), pilot.end(), chosen + seats);
   std::sort(chosen, chosen + capacity);
-  if (pages) pages->cover.prepare(chosen,capacity,chart);
+  if (cover) cover->prepare(chosen, capacity, chart);
 }
 
 // Assign every atom to its nearest landmark, then replace each landmark by the
@@ -292,129 +324,131 @@ inline void landmarks(const Source& s, const u32* rows, i64 atoms, i64 h, i64 ca
 // radii follow the canonical order of the cells, and so does `place`: the row of
 // the matrix that is a cell, or kOwn plus a row of `table`, where the means of
 // larger cells go in the caller's units. With `whole` every cell gets a row.
-void quadrature(const Source& s, const u32* order, const i64* starts, i64 atoms, i64 observations, const i64* chosen,
-                i64 capacity, bool whole, double* table, u32* place, i64* mass, double* spread, u16* owner, int threads,
-                RowPages* pages = nullptr) {
+void quadrature(const Source& s, const u32* order, const i64* starts, i64 atoms, i64 observations, const i64* chosen, i64 capacity, bool whole,
+                double* table, u32* place, i64* mass, double* spread, u16* owner, int threads, RowPages* pages = nullptr,
+                PilotCover* cover = nullptr) {
   const i64 d = s.d;
   auto row = [&](i64 a) { return order[starts ? starts[a] : a]; };
   auto weight = [&](i64 a) { return starts ? (a + 1 < atoms ? starts[a + 1] : observations) - starts[a] : i64{1}; };
+  // Membership is accumulated in canonical order, even when the source
+  // must be streamed. Each tile is stably counted by destination before
+  // continuing the serial mean and distance accumulator for every cell.
   Buffer<u16> cell(atoms);
-  {
-    // A landmark is its own nearest landmark; search only for the others.
-    Buffer<u32> other(atoms - capacity);
-    for (i64 a = 0, c = 0, at = 0; a < atoms; ++a) {
-      if (c < capacity && chosen[c] == a) cell[a] = static_cast<u16>(c++);
-      else other[at++] = static_cast<u32>(a);
+  Buffer<double> radius(capacity), inner(capacity);
+  Buffer<i64> own(capacity), first_atom(capacity), distinct(capacity);
+  std::vector<u32> seed, rest, other;
+  Source ref = select(
+      s, capacity, [&](i64 c) { return row(chosen[c]); }, seed);
+  Buffer<u8> copy;
+  if (pages) ref = pages->selected(s, starts, chosen, capacity, copy, threads);
+  const bool grouped = cover && ref.device && gpu_pays(static_cast<double>(atoms - capacity) * capacity * d);
+  Ranking want;
+  want.k = 1;
+  want.measured = false;
+  i64 next = 0;
+  auto visit = [&](const Source& part, i64 first) {
+    const i64 length = part.n;
+    other.clear();
+    for (i64 i = first; i < first + length; ++i) {
+      if (next < capacity && chosen[next] == i) cell[i] = static_cast<u16>(next++);
+      else other.push_back(static_cast<u32>(i));
     }
-    std::vector<u32> seed, rest;
-    Source ref = select(s, capacity, [&](i64 c) { return row(chosen[c]); }, seed);
-    Buffer<u8> copy;
-    if (pages) ref=pages->references(s,seed.data(),capacity,copy);
-    const bool grouped=pages && ref.device && gpu_pays(static_cast<double>(atoms-capacity)*capacity*s.d);
-    Ranking want;
-    want.k = 1;
-    want.measured = false;
-    auto assign = [&](const Source& query, i64 first) {
-      if (pages && pages->cover.ready()) {
-        pages->cover.assign(ref,query,other.data()+first,cell.data(),threads,grouped);
-        return;
+    if (!other.empty()) {
+      Source query = select(
+          part, static_cast<i64>(other.size()), [&](i64 p) { return other[p] - first; }, rest);
+      if (cover && cover->ready()) cover->assign(ref, query, other.data(), cell.data(), threads, grouped);
+      else
+        nearest(
+            ref, query, &want, 1, threads, [&](int, i64 i, const u32* id, const double*, i64) { cell[other[i]] = static_cast<u16>(id[0]); }, grouped);
+    }
+    const i64 tasks = std::min<i64>(length, threads);
+    Buffer<i64> scratch(tasks * capacity), start(capacity + 1);
+    Buffer<u32> member(length);
+    Pool::instance().run(tasks, threads, [&](i64 k, int) {
+      i64* count = scratch.data() + k * capacity;
+      for (i64 p = k * length / tasks; p < (k + 1) * length / tasks; ++p) ++count[cell[first + p]];
+    });
+    i64 total = 0;
+    for (i64 c = 0; c < capacity; ++c) {
+      start[c] = total;
+      for (i64 k = 0; k < tasks; ++k) {
+        i64& at = scratch[k * capacity + c];
+        i64 count = at;
+        at = total;
+        total += count;
       }
-      nearest(ref, query, &want, 1, threads, [&](int, i64 i, const u32* id, const double*, i64) {
-        cell[other[first+i]] = static_cast<u16>(id[0]);
-      },grouped);
-    };
-    if (pages) pages->atoms(s,starts,other.data(),atoms-capacity,assign);
-    else assign(select(s, atoms-capacity, [&](i64 i) { return row(other[i]); }, rest),0);
-  }
-  Buffer<i64> start(capacity + 1);
-  for (i64 a = 0; a < atoms; ++a) ++start[cell[a] + 1];
-  for (i64 c = 0; c < capacity; ++c) start[c + 1] += start[c];
-  Buffer<u32> member(atoms);
-  {
-    Buffer<i64> at(capacity);
-    std::copy_n(start.data(), capacity, at.data());
-    for (i64 a = 0; a < atoms; ++a) member[at[cell[a]]++] = static_cast<u32>(a);
+    }
+    start[capacity] = total;
+    Pool::instance().run(tasks, threads, [&](i64 k, int) {
+      i64* cursor = scratch.data() + k * capacity;
+      for (i64 p = k * length / tasks; p < (k + 1) * length / tasks; ++p) member[cursor[cell[first + p]]++] = static_cast<u32>(p);
+    });
+    parallel_for(capacity, 64, threads, [&](i64 a, i64 b, int) {
+      std::vector<double> batch(static_cast<std::size_t>(kBatch * d));
+      for (i64 c = a; c < b; ++c) {
+        if (start[c] == start[c + 1]) continue;
+        i64 have = own[c];
+        double wide = inner[c];
+        double* m = table + c * d;
+        if (!have) first_atom[c] = first + member[start[c]];
+        distinct[c] += start[c + 1] - start[c];
+        for (i64 j = start[c]; j < start[c + 1]; j += kBatch) {
+          const i64 size = std::min(kBatch, start[c + 1] - j);
+          load_rows(
+              part, size, [&](i64 p) { return member[j + p]; }, batch.data());
+          for (i64 p = 0; p < size; ++p) {
+            const double* z = batch.data() + p * d;
+            const i64 w = weight(first + member[j + p]), num = have + w;
+            if (!have) std::copy_n(z, d, m);
+            else {
+              const double scale = static_cast<double>(w) / static_cast<double>(num);
+              double d2 = 0.0;
+              for (i64 h = 0; h < d; ++h) {
+                const double delta = z[h] - m[h];
+                m[h] += delta * scale;
+                d2 += delta * (z[h] - m[h]);
+              }
+              wide += static_cast<double>(w) * d2;
+            }
+            have = num;
+          }
+        }
+        own[c] = have;
+        inner[c] = wide;
+      }
+    });
+  };
+  if (pages) pages->atoms(s, starts, nullptr, atoms, threads, visit);
+  else {
+    std::vector<u32> ids;
+    visit(select(s, atoms, row, ids), 0);
   }
   std::vector<u32> entry(static_cast<std::size_t>(capacity));
   u32 slots = 0;
   for (i64 c = 0; c < capacity; ++c) {
-    const u32 first = row(member[start[c]]);
-    const bool copy = whole || start[c + 1] - start[c] > 1;
-    entry[static_cast<std::size_t>(c)] = copy ? kOwn | slots++ : (s.index ? s.index[first] : first);
+    // Compact means in place. A table slot is never to the right of its
+    // landmark, so no live mean can be overwritten by an earlier one.
+    double* m = table + c * d;
+    inner[c] /= static_cast<double>(own[c]);
+    radius[c] = squared_norm(m, d);
+    const auto first = row(first_atom[c]);
+    if (!whole && distinct[c] == 1) {
+      entry[c] = s.index ? s.index[first] : first;
+      continue;
+    }
+    double* out = table + static_cast<i64>(slots) * d;
+    entry[c] = kOwn | slots++;
+    if (distinct[c] == 1) load_raw(s, first, out);
+    else
+      for (i64 k = 0; k < d; ++k) out[k] = s.origin[k] + s.unit * (m[k] + s.mean[k]);
   }
-  Buffer<double> radius(capacity), inner(capacity);
-  Buffer<i64> own(capacity);
-  // A page continues every cell at precisely the next atom. For a cell
-  // spanning pages, its eventual output slot holds its running mean; no
-  // parallel sum or merge of partial Welford states can change the bits.
-  Buffer<i64> cursor(capacity);
-  std::copy_n(start.data(),capacity,cursor.data());
-  auto accumulate = [&](const Source& part,i64 first,i64 limit) {
-    parallel_for(capacity, 64, threads, [&](i64 a, i64 b, int) {
-      std::vector<double> batch(static_cast<std::size_t>(kBatch * d)), mean(static_cast<std::size_t>(d));
-      i64 at[kBatch];
-      double* x = batch.data();
-      for (i64 c = a; c < b; ++c) {
-        const i64 begin = cursor[c];
-        if (begin == start[c+1] || member[begin] >= limit) continue;
-        const u32 to = entry[static_cast<std::size_t>(c)];
-        double* m = pages && (to & kOwn) ? table + static_cast<i64>(to ^ kOwn) * d : mean.data();
-        i64 have = own[c];
-        double wide = inner[c];
-        i64 t = begin;
-        for (; t < start[c+1] && member[t] < limit; ++t) {
-          const i64 q = (t - begin) % kBatch;
-          if (!q) {
-            i64 size = std::min(kBatch, start[c + 1] - t);
-            if (pages) {
-              while (member[t+size-1] >= limit) --size;
-              for (i64 e=0;e<size;++e) at[e]=member[t+e]-first;
-            } else {
-              for (i64 e = 0; e < size; ++e) at[e] = starts ? starts[member[t + e]] : static_cast<i64>(member[t + e]);
-              follow(order, at, size);
-            }
-            load_batch(part, at, size, x);
-          }
-          const double* z = x + q * d;
-          const i64 w = weight(member[t]);
-          const i64 total = have + w;
-          if (!have) {
-            std::copy_n(z, d, m);
-          } else {
-            const double scale = static_cast<double>(w) / static_cast<double>(total);
-            double d2 = 0.0;
-            for (i64 k = 0; k < d; ++k) {
-              const double delta = z[k] - m[k];
-              m[k] += delta * scale;
-              d2 += delta * (z[k] - m[k]);
-            }
-            wide += static_cast<double>(w) * d2;
-          }
-          have = total;
-        }
-        cursor[c] = t;
-        own[c] = have;
-        inner[c] = wide;
-        if (t != start[c+1]) continue;
-        inner[c] = wide / static_cast<double>(have);
-        radius[c] = squared_norm(m, d);
-        if (!(to & kOwn)) continue;
-        // A cell of one row is that row, to the bit.
-        double* out = table + static_cast<i64>(to ^ kOwn) * d;
-        if (start[c + 1] - start[c] == 1) load_raw(s, row(member[start[c]]), out);
-        else for (i64 k = 0; k < d; ++k) out[k] = s.origin[k] + s.unit * (m[k] + s.mean[k]);
-      }
-    });
-  };
-  if (pages) pages->atoms(s,starts,nullptr,atoms,[&](const Source& part,i64 first) { accumulate(part,first,first+part.n); });
-  else accumulate(s,0,atoms);
   std::vector<u32> rank(static_cast<std::size_t>(capacity));
   std::iota(rank.begin(), rank.end(), 0u);
   std::vector<double> left(static_cast<std::size_t>(d)), right(static_cast<std::size_t>(d));
   auto read = [&](u32 c, std::vector<double>& out) {
     const u32 from = entry[c];
     if (from & kOwn) std::copy_n(table + static_cast<i64>(from ^ kOwn) * d, d, out.begin());
-    else load_raw(s, row(member[start[c]]), out.data());
+    else load_raw(s, row(first_atom[c]), out.data());
   };
   std::sort(rank.begin(), rank.end(), [&](u32 i, u32 j) {
     if (radius[i] != radius[j]) return radius[i] < radius[j];
