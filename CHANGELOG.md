@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.16.1] - 2026-12-25
+
+### Fixed
+- **Exact zero centered moments for singleton blocks (`csrc/blocks.hpp`, `csrc/projection.hpp`, `src/fissure/_stats.py`):** Singleton blocks (`count <= 1`) have algebraically zero centered scatter, but distinct floating-point reduction orders between `block_moments` and projected whitened-moment passes could leave a `~1e-30` residual on rank-deficient high-dimensional matrices, causing the `(n - 1)/(n + 1)` concentration denominator to divide by zero (`+inf` log-ratio, `NaN` local noise, and spurious splits on sparse high-dimensional `k-of-n` tables). Both CPU/GPU whitened-moment passes, native `concentration()`, and the pure-Python fallback now enforce exact zero centered second/fourth moments and zero concentration excess for `count <= 1`.
+- **Pure-Python fallback `_reach_lazy` sort parity (`src/fissure/_stats.py`):** Sorted concatenated 1D projections before calling `_halves()` inside `_reach_lazy()`, matching `_spread_distance` and the native C++ backend bit-for-bit on stretched distributions where observation radius order differs from axis projection order.
+
 ## [0.16.0] - 2026-12-25
 
 ### Added

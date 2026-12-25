@@ -617,3 +617,78 @@ def test_v0160_in_core_equals_streamed_order_parity(tmp_path, monkeypatch):
         assert np.array_equal(m_mm.labels_[inv], m_ram.labels_), f"{tag} labels mismatch"
         assert np.allclose(m_mm.linkage_, m_ram.linkage_, atol=1e-12, rtol=1e-12), f"{tag} linkage mismatch"
         del mm
+
+
+def test_v0161_singleton_projected_moments_zero_and_finite():
+    """Singleton blocks (count <= 1) yield exact zero whitened moments and finite zero concentration on CPU and Python fallback."""
+    import warnings
+    from fissure._native import _native as nlib, _support as nsup
+    from fissure._stats import _Moments, _whitened_concentration
+
+    rng = np.random.default_rng(7)
+    Z = rng.normal(0.0, 1.0, (18, 16)).astype(np.float64)
+    Z[:, -1] = -Z[:, :-1].sum(axis=1)  # exact rank 15 < 16 triggers projected axes
+    x = nsup.Rows(Z, None, False, pages=False)
+    sites, owner, count, _ = nsup.quadrature(x)
+    ev = x.span()
+    assert len(ev) < Z.shape[1]
+    labels = np.zeros(len(sites), dtype=np.int32)
+    labels[-4:] = np.arange(1, 5)
+    counts_in = np.bincount(labels[owner], minlength=5).astype(np.int64)
+    parts = x.moments(owner, labels, counts_in)
+    means = np.stack([p.mean for p in parts])
+    pooled = x.pooled(parts)
+    pooled.flat[:: len(ev) + 1] += 1e-2
+    metric = nlib.Metric(pooled, np.sqrt(counts_in.astype(float))[:, None] * means, len(x))
+    sec, f4 = x.whitened(owner, labels, means, metric)
+    assert np.all(sec[counts_in <= 1] == 0.0)
+    assert np.all(f4[counts_in <= 1] == 0.0)
+    # Even if tiny roundoff is passed directly to concentration(), singleton blocks stay exactly 0.0 and finite.
+    sec_eps = sec.copy()
+    f4_eps = f4.copy()
+    sec_eps[1:] = 1e-30
+    f4_eps[1:] = 1e-60
+    with warnings.catch_warnings(record=True) as wlog:
+        warnings.simplefilter("always", RuntimeWarning)
+        lr, var = x.concentration(parts, metric, sec_eps, f4_eps, True)
+        p_sing = _Moments(1, np.zeros(4), None, factor=np.empty((0, 4)))
+        p_grp = _Moments(4, np.zeros(4), np.eye(4))
+        lr_py, var_py = _whitened_concentration(
+            [p_grp, p_sing], np.eye(4), np.array([4.0, 1e-30]), np.array([4.0, 1e-60]), True
+        )
+    assert len(wlog) == 0, f"Unexpected RuntimeWarnings: {[str(w.message) for w in wlog]}"
+    assert np.all(np.isfinite(lr)) and np.all(lr[counts_in <= 1] == 0.0)
+    assert np.all(np.isfinite(var)) and np.all(var[counts_in <= 1] == 0.0)
+    assert np.isfinite(lr_py[1]) and lr_py[1] == 0.0 and var_py[1] == 0.0
+
+
+def test_v0161_python_fallback_reach_lazy_sorted_parity():
+    """Pure-Python _reach_lazy sorts projections before _halves(), matching sorted reference and native backend."""
+    from fissure._graph import graph as py_graph
+    from fissure._propose import contract as py_contract
+    from fissure._stats import _background, _halves, _log_odds, _one_mode, _stretched_py
+    from fissure._support import Rows, quadrature as py_quad
+
+    rng = np.random.default_rng(42)
+    X = rng.standard_normal((160, 6)).astype(np.float64) * 1.2
+    X[:100, 0] = rng.uniform(-6.0, 1.0, 100)
+    X[100:, 0] = rng.uniform(1.2, 7.0, 60)
+    x_p = Rows(X)
+    sites_p, owner_p, count_p, spread_p = py_quad(x_p, "cpu", return_spread=True)
+    ev_p = x_p.span()
+    w_p, _, _, _, _, st_p = py_graph(sites_p, count_p, "cpu", len(ev_p), return_state=True, spread=spread_p)
+    z2 = (sites_p[:, 0] > 0.0).astype(np.int32)
+    q2 = py_contract(w_p, z2)
+    vol2 = np.asarray(q2.sum(axis=1)).ravel()
+    parts_p, bg_p = _background(x_p, ev_p, z2, owner_p, q2, vol2, w_p, state=st_p)
+    r_py = bg_p.contact(parts_p[0], parts_p[1], -1.0, 1.0).get_reach()
+
+    delta = parts_p[0].mean - parts_p[1].mean
+    axis = delta / np.linalg.norm(delta)
+    pos_both = np.sort(np.concatenate([bg_p._positions(parts_p[0], axis), bg_p._positions(parts_p[1], axis)]))
+    lon_ref = (
+        parts_p[0].count * _stretched_py(parts_p[0], parts_p[0].quad(axis))
+        + parts_p[1].count * _stretched_py(parts_p[1], parts_p[1].quad(axis))
+    )
+    r_ref = _log_odds(lon_ref * _one_mode(len(pos_both), *_halves(pos_both)) / (parts_p[0].count + parts_p[1].count))
+    assert abs(r_py - r_ref) < 1e-12

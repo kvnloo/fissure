@@ -587,7 +587,7 @@ class _Background:
         def _reach_lazy(l=left, r=right, ax=axis, al=along, bg=self):
             lon = l.count * _stretched_py(l, al[0]) + r.count * _stretched_py(r, al[1])
             if lon > 0.0:
-                pos = np.concatenate([bg._positions(block, ax) for block in (l, r)])
+                pos = np.sort(np.concatenate([bg._positions(block, ax) for block in (l, r)]))
                 lon *= _one_mode(len(pos), *_halves(pos)) / (l.count + r.count)
             return _log_odds(lon)
         return _Contact(base, residual, spread, innovation, missing, memory, resolved, local_noise + math.log(missing), _reach_lazy)
@@ -653,9 +653,9 @@ def _whitened_concentration(parts, whitening, radii, fourth, need_var):
 
     for i_b, part in enumerate(parts):
         tot_r = radii[i_b]
-        if tot_r == 0.0:
-            continue
         m_c = part.count
+        if m_c <= 1 or tot_r == 0.0:
+            continue
         if part.factor is not None:
             if len(part.factor):
                 buf_idx.append(i_b)
@@ -783,6 +783,8 @@ def _background(x, eigenvalues, labels, owner, quotient, volume, w, state=None):
         r2 = np.einsum("ij,ij->i", residuals, residuals)
         radii_m[mi] += r2.sum()
         fourth_m[mi] += r2 @ r2
+    radii_m[counts_m <= 1] = 0.0
+    fourth_m[counts_m <= 1] = 0.0
     log_ratio = _whitened_concentration(mod_parts, whitening_m, radii_m, fourth_m, False)
     pi_m = vol_mod / vol_mod.sum()
     centre = pi_m @ means_m
@@ -873,6 +875,8 @@ def _background(x, eigenvalues, labels, owner, quotient, volume, w, state=None):
         r2_0 = np.einsum("ij,ij->i", res0, res0)
         rad0[i_b] += r2_0.sum()
         f40[i_b] += r2_0 @ r2_0
+    rad0[counts0 <= 1] = 0.0
+    f40[counts0 <= 1] = 0.0
     lr0, var0 = _whitened_concentration(parts, whitening0, rad0, f40, True)
     pr0 = rad0.sum() / len(x)
     scl0 = (rad0 + pr0) / counts0 if pr0 else np.ones(k0)

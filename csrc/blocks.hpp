@@ -267,6 +267,7 @@ inline void whitened_moments(const Measure& m, const Blocks& blocks, i64 k, cons
   };
   std::vector<Piece> pieces;
   for (i64 b = 0; b < k; ++b) {
+    if (blocks.start[b + 1] - blocks.start[b] <= 1) continue;
     for (i64 t = blocks.start[b]; t < blocks.start[b + 1]; t += kPiece) pieces.push_back({b, t, std::min(blocks.start[b + 1], t + kPiece)});
   }
   std::vector<double> two(pieces.size()), four(pieces.size());
@@ -352,10 +353,10 @@ inline void concentration(const Loader& load, const Block* block, i64 k, i64 d, 
   Pool::instance().run(k, team, [&](i64 b, int) {
     log_ratio[b] = 0.0;
     if (variance) variance[b] = 0.0;
-    if (second[b] == 0.0) return;
+    const Block& own = block[b];
+    if (own.count <= 1 || second[b] == 0.0) return;
     // The whitened scatter, or the Gram matrix of whitened rows, which has
     // the same non-zero spectrum.
-    const Block& own = block[b];
     const bool wide = own.count < d;
     const i64 side = wide ? own.count : d;
     Buffer<double> g(side * side);

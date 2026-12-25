@@ -145,8 +145,13 @@ class Projection {
         s += partial[2 * q];
         f += partial[2 * q + 1];
       }
-      second[j] = s;
-      fourth[j] = f;
+      if (blocks.start[j + 1] - blocks.start[j] <= 1) {
+        second[j] = 0.0;
+        fourth[j] = 0.0;
+      } else {
+        second[j] = s;
+        fourth[j] = f;
+      }
     }
     return true;
   }

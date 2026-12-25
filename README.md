@@ -1,4 +1,4 @@
-# FISSURE (v0.16.0)
+# FISSURE (v0.16.1)
 
 **Zero-tuning, GPU-accelerated hierarchical clustering with calibrated null rejection.**
 
@@ -24,6 +24,11 @@ FISSURE (`fissure-cluster`) replaces resolution-parameter clustering such as Lei
 FISSURE builds an adaptive reversible contact graph at local empty-ball scale, proposes candidate groups by spectral sweep, and greedily merges any pair whose diffusion separation fails an analytical likelihood and unimodal-spread test against a localized background.
 
 The full mathematical derivation is in [METHOD.md](METHOD.md).
+
+### What's new in v0.16.1
+
+- **Exact zero centered moments for singleton blocks:** Enforces algebraically zero centered second and fourth moments for single-observation blocks across CPU, GPU, and pure-Python fallback paths, eliminating floating-point roundoff infinities and warnings on rank-deficient sparse high-dimensional binary tables (curing all 11/11 NaN-triggered splits across 10,000 × 512 sparse binary grids to 0/18 with 0 warnings, and speeding up 10,000 × 512 3-hot CPU fits 2.52× from 32.70 s to 12.98 s).
+- **Exact pure-Python fallback reach parity:** Sorts concatenated 1D projections before evaluating the unimodal half-variance cut inside the pure-Python fallback, restoring bit-identical Native GPU, Native CPU, and pure-Python fallback agreement on stretched binary depth nulls with zero changes across all 17 open single-cell benchmarks and all 9 real atlases.
 
 ### What's new in v0.16.0
 
@@ -128,12 +133,12 @@ It also passes 0/15 shuffled PBMC 68k, 7/7 disconnected stacks, and 30/30 trache
 
 Datasets marked † were held out in v0.1.0 (candidates in later releases were evaluated on them before locking); accuracy numbers are read programmatically from [benchmarks/final_scorecard.json](benchmarks/final_scorecard.json).
 
-| Dataset (N, true K) | FISSURE v0.16.0 (L4 GPU / 8c CPU) | Leiden (res=1.0) | Leiden sweep (0.2–5.0) ARI | Louvain | PhenoGraph | HDBSCAN |
+| Dataset (N, true K) | FISSURE v0.16.1 (L4 GPU / 8c CPU) | Leiden (res=1.0) | Leiden sweep (0.2–5.0) ARI | Louvain | PhenoGraph | HDBSCAN |
 |---|---:|---:|---:|---:|---:|---:|
 | MNIST digits (70,000, 10) | K=10, ARI 0.918, NMI 0.905 (2.27s / 3.02s) | K=13, ARI 0.850, NMI 0.886 (10.97s) | 0.262–0.905 | ARI 0.785 | — | ARI 0.052 (83% noise) |
 | Fashion-MNIST (70,000, 10) | K=9, ARI 0.468, NMI 0.665 (3.67s / 2.99s) | K=23, ARI 0.387, NMI 0.604 (10.31s) | 0.142–0.467 | ARI 0.412 | — | ARI 0.026 (35% noise) |
-| Human immune (33,506, 16) | K=39, ARI 0.427, NMI 0.693, rF1 0.727 (1.69s / 1.30s) | K=39, ARI 0.282, NMI 0.639 (5.01s) | 0.168–0.386 | ARI 0.298 | ARI 0.318 (18.5s) | ARI 0.269 (36% noise) |
-| Human heart (60,668, 66) | K=37, ARI 0.256, NMI 0.586, rF1 0.253 (2.40s / 3.24s) | K=43, ARI 0.081, NMI 0.563 (8.31s) | 0.039–0.252 | ARI 0.082 | — | ARI 0.577 (28% noise) |
+| Human immune (33,506, 16) | K=39, ARI 0.426, NMI 0.693, rF1 0.727 (1.69s / 1.30s) | K=39, ARI 0.282, NMI 0.639 (5.01s) | 0.168–0.386 | ARI 0.298 | ARI 0.318 (18.5s) | ARI 0.269 (36% noise) |
+| Human heart (60,668, 66) | K=37, ARI 0.256, NMI 0.586, rF1 0.252 (2.40s / 3.24s) | K=43, ARI 0.081, NMI 0.563 (8.31s) | 0.039–0.252 | ARI 0.082 | — | ARI 0.577 (28% noise) |
 | Hydra atlas (22,707, 38) | K=30, ARI 0.645, NMI 0.839, rF1 0.563 (1.38s / 0.96s) | K=37, ARI 0.611, NMI 0.823 (3.01s) | 0.367–0.617 | ARI 0.621 | ARI 0.611 (13.7s) | ARI 0.134 (52% noise) |
 | Human pancreas † (16,382, 14) | K=26, ARI 0.435, NMI 0.704, rF1 0.420 (0.79s / 0.46s) | K=31, ARI 0.296, NMI 0.665 (3.17s) | 0.158–0.411 | ARI 0.316 | ARI 0.314 (9.4s) | ARI 0.111 (43% noise) |
 | Human lung † (32,472, 17) | K=36, ARI 0.484, NMI 0.726, rF1 0.804 (1.81s / 1.23s) | K=41, ARI 0.427, NMI 0.734 (4.48s) | 0.224–0.484 | ARI 0.416 | ARI 0.387 (18.1s) | ARI 0.214 (40% noise) |
@@ -152,7 +157,7 @@ Datasets marked † were held out in v0.1.0 (candidates in later releases were e
 | `predict()` on MNIST, 11,211 unseen cells | 93,713 cells/s; test ARI 0.953; OOD AUROC 0.949 | 0.120 s | — |
 | `predict()` on Hydra, 4,348 unseen cells | 48,694 cells/s; test ARI 0.578; OOD AUROC 0.964 | 0.089 s | — |
 
-## Known limitations (v0.16.0)
+## Known limitations (v0.16.1)
 
 - **Ultra-rare real spikes & closely related OOD pairs:** On real blood cells spiked at 0.2% (20 of 10,040 cells), rare-group F1 is 0.27 (vs. 0.97 at 0.5% and 0.76–0.88 on airway ionocytes/tuft/neuroendocrine cells); OOD novelty AUROC is 0.964 on Hydra and 0.949 on MNIST, and 0.785 averaged across five closely related blood-subtype pairs.
 - **GPU VRAM & host page-cache RSS:** GPU-resident caching speeds up large fits up to 2.85× at higher VRAM (0.58–2.34 GiB at 1M–10M; 11.34 GiB grouped and 20.84 GiB connected at 100M on an L4). On 32 GiB hosts, mapped page-cache RSS rises on grouped 20M/100M (3.47/16.38 GiB) and is reclaimed automatically under tighter RAM limits.
@@ -161,7 +166,7 @@ Datasets marked † were held out in v0.1.0 (candidates in later releases were e
 - **Discrete, binary-count & shuffled-Zeisel nulls:** Equal-weight multi-column categorical tables drop 41 → 13/144 (21 → 6/144 expanded, 36 → 3/108 unseen), sparse `k-of-n` stays 5/432, and binary CD14 stays 11/30; shuffled Zeisel count-PCA tables show 6/15 false splits (0/5 at 5k, 1/5 at 10k, 5/5 at 35k).
 - **Equidistant many-group mixtures:** On 432 synthetic 20–40-group equidistant mixtures (40–80D, 5–7 SD, equal or near-equal sizes), 70 merge further (mean ARI 0.7227 → 0.6839; K = 1 rises 93 → 112; 40 equal 80D groups at 6 SD merge to K = 1). Random-center mixtures (0/288), real-shaped mixtures (0/48), hubs (0/144), and all real atlases are unchanged.
 - **Human heart subsample stability:** Full-dataset human heart ARI stays 0.256 while 99%-subsample median ARI stays 0.164 (0 collapses).
-- **Open sensitive constants (7):** Seven dimensionless factors remain sensitive under 0.5×/2× sweeps (zero new in v0.16.0): both `0.5 * rank` factors, merge factor `3`, innovation `0.5`, prior `0.25`, noise `0.5`, and the `π²/3` strip-unit factor.
+- **Open sensitive constants (7):** Seven dimensionless factors remain sensitive under 0.5×/2× sweeps (zero new in v0.16.1): both `0.5 * rank` factors, merge factor `3`, innovation `0.5`, prior `0.25`, noise `0.5`, and the `π²/3` strip-unit factor.
 
 <details>
 <summary>Fixed internal constants and modeling choices</summary>
