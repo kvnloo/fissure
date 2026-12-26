@@ -408,23 +408,23 @@ class _Contact:
     reach_fn: object = None
     _reach_cache: object = None
 
-    def overlap(self):
+    def overlap(self, dest=1.0):
         odds = self.residual * self.missing
         chart = 0.0
         if math.isfinite(odds):
             chart = np.logaddexp(math.log(odds) if odds else -math.inf, -self.spread) - math.log1p(odds)
         chart += self.memory - math.log1p(self.innovation / (1.0 + self.residual))
-        return float(np.logaddexp(self.noise, max(self.resolved, chart)))
-
+        resolved = self.resolved + (math.log(dest) if dest > 0.0 else -math.inf)
+        return float(np.logaddexp(self.noise, max(resolved, chart)))
 
     def get_reach(self):
         if self._reach_cache is None:
             self._reach_cache = self.reach_fn() if self.reach_fn is not None else -math.inf
         return self._reach_cache
 
-    def margin(self, leaving=0.0, wider=0.0):
+    def margin(self, leaving=0.0, wider=0.0, dest=1.0):
         b = self.base + wider
-        ov = self.overlap()
+        ov = self.overlap(dest)
         m = b + ov
         lv = leaving * math.exp(wider) / (1.0 + self.residual)
         if lv > 0.0:
@@ -446,6 +446,7 @@ class _Background:
     axes: np.ndarray
     scale_field: np.ndarray
     rows: tuple  # the measure, its rows block after block, and where each block starts
+    pilot_map: tuple | None = None
 
     def _positions(self, block, axis):
         """Rows of a block along a direction."""
@@ -533,15 +534,6 @@ class _Background:
         distance = 0.25 * self.rank * float(delta @ delta) / (av + bv)
 
         # The displacement against the motions of all other contrasts.
-        contrast = np.zeros_like(self.root_counts)
-        contrast[list(left.members)] = math.sqrt(mass) / a
-        contrast[list(right.members)] = -math.sqrt(mass) / b
-        contrast *= self.root_counts
-        projection = self.directions.T @ contrast
-        unexplained = 0.0
-        if len(projection) < len(contrast) - 1:
-            remainder = contrast - self.directions @ projection
-            unexplained = remainder @ remainder
         iso = 2.0 * self.variance / d
         scatter = left.to_dense() + right.to_dense()
         scatter.flat[:: d + 1] += iso
@@ -551,38 +543,111 @@ class _Background:
         directional = float(np.sum(level * level)) / square
         variance = trace / ((a + b) * self.rank)
         spherical = trace**2 / (d * square)
-        ratio = self.power / (variance + directional * self.power)
-        loss = directional * ratio
         kept = variance / (variance + directional * self.power)
-        weights = projection**2
-        denominator = unexplained + weights @ kept
-        energy = (len(contrast) - 1) * (weights @ ratio) / denominator
-        increment = (weights @ (kept * loss)) / denominator
         untouched = d - len(kept)
-        dimension = untouched + kept.sum() + increment
-        second = (weights @ (kept**2 * loss)) / denominator
-        fisher = 0.5 * (untouched + kept @ kept + 2.0 * second + increment**2)
-        # The displacement first makes up for the variance missing along its line.
-        lack = max(0.0, 1.0 - (sum(along) + iso) / ((a + b) * variance))
-        excess = max(0.0, (energy - (a + b) * lack) / dimension - 1.0)
-        units = a + b + 1
-        gain = units * math.log1p(excess / units) - math.log1p(excess)
-        entropy = math.lgamma(a + b + 1) - math.lgamma(a + 1) - math.lgamma(b + 1)
-        innovation = float(np.logaddexp(0.0, fisher * spherical * gain - entropy)) / mass
 
-        field = self.scale_field
-        missing = 1.0 - (contrast @ field) ** 2 / (field @ field + 1.0 + self.rank)
+        if self.pilot_map is not None:
+            fine_to_pilot, init_counts, inv_root_c0 = self.pilot_map
+            k0 = len(inv_root_c0)
+            p_vec = np.zeros(k0, dtype=np.float64)
+            for mb in left.members:
+                p_vec[fine_to_pilot[mb]] += (math.sqrt(mass) / a) * init_counts[mb]
+            for mb in right.members:
+                p_vec[fine_to_pilot[mb]] -= (math.sqrt(mass) / b) * init_counts[mb]
+            p_vec *= inv_root_c0
+            g_vec = math.sqrt(mass) * delta
+            V0 = self.axes
+            V0T = V0.T
 
-        # How long the walk remembers its energy.
-        delivered = (self.axes @ delta) * (kept / denominator)
-        phase = self.variance / (2.0 * fisher * self.rank) * mass * float(delivered @ delivered) / variance**2
-        shape, off = _shape_moments(scatter, self.axes)
-        update = np.sqrt(kept * loss / denominator) * projection
-        response = kept[:, None] * shape + np.outer(update, update @ shape)
-        seen = 2.0 * np.sum(response * shape) - np.sum(response * response.T)
-        tiny = np.finfo(float).tiny
-        gap = max(-math.expm1(-phase) + math.exp(-phase) * (trace**2 / square * (off + seen)), tiny)
-        memory = math.log(max(2.0 - gap, tiny)) - math.log(gap)
+            def apply_A0(xv):
+                return xv + V0T @ ((kept - 1.0) * (V0 @ xv))
+
+            shape, off = _shape_moments(scatter, V0)
+            response0 = kept[:, None] * shape
+            seen0 = 2.0 * float(np.sum(response0 * shape)) - float(np.sum(response0 * response0.T))
+            p2 = float(p_vec @ p_vec)
+            scale_c = directional / max(k0 - 1, 1)
+            if p2 <= 0.0 or scale_c <= 0.0:
+                Ag = apply_A0(g_vec)
+                energy = float(g_vec @ Ag) / variance
+                dimension = untouched + float(kept.sum())
+                fisher = 0.5 * (untouched + float(kept @ kept))
+                norm_Ag2 = float(Ag @ Ag)
+                seen_all = off + seen0
+            else:
+                s0 = np.sqrt(max(k0 - 1, 1) * self.power)
+                h_vec = V0T @ (s0 * (self.directions.T @ p_vec))
+                Ah = apply_A0(h_vec)
+                Ag = apply_A0(g_vec)
+                B = np.column_stack((h_vec, g_vec))
+                E = np.column_stack((Ah, Ag))
+                S_inv = np.array([[-p2, -1.0], [-1.0, 0.0]], dtype=np.float64)
+                W_inv = np.linalg.inv((variance / scale_c) * S_inv + B.T @ E)
+                Afg = Ag - E @ (W_inv @ (E.T @ g_vec))
+                energy = float(g_vec @ Afg) / variance
+                norm_Ag2 = float(Afg @ Afg)
+                EtE = E.T @ E
+                dimension = untouched + float(kept.sum()) - float(np.sum(W_inv * EtE))
+                A0_E = np.column_stack((apply_A0(Ah), apply_A0(Ag)))
+                M_sq = W_inv @ EtE
+                fisher = 0.5 * (untouched + float(kept @ kept) - 2.0 * float(np.sum(W_inv * (E.T @ A0_E))) + float(np.sum(M_sq * M_sq.T)))
+                X_E = (scatter @ E) / trace
+                A0_XE = X_E + V0T @ ((kept - 1.0)[:, None] * (V0 @ X_E))
+                M_q = W_inv @ (E.T @ X_E)
+                seen_all = (
+                    (off + seen0)
+                    - 2.0 * float(np.sum(W_inv * (X_E.T @ X_E)))
+                    + 2.0 * float(np.sum(W_inv * (X_E.T @ A0_XE)))
+                    - float(np.sum(M_q * M_q.T))
+                )
+            lack = max(0.0, 1.0 - (sum(along) + iso) / ((a + b) * variance))
+            excess = max(0.0, (energy - (a + b) * lack) / dimension - 1.0)
+            units = a + b + 1
+            gain = units * math.log1p(excess / units) - math.log1p(excess)
+            entropy = math.lgamma(a + b + 1) - math.lgamma(a + 1) - math.lgamma(b + 1)
+            innovation = float(np.logaddexp(0.0, fisher * spherical * gain - entropy)) / mass
+            field = self.scale_field
+            missing = 1.0 - float(p_vec @ field) ** 2 / (float(field @ field) + 1.0 + self.rank)
+            phase = self.variance / (2.0 * fisher * self.rank) * norm_Ag2 / variance**2
+            tiny = np.finfo(float).tiny
+            gap = max(-math.expm1(-phase) + math.exp(-phase) * (trace**2 / square * seen_all), tiny)
+            memory = math.log(max(2.0 - gap, tiny)) - math.log(gap)
+        else:
+            contrast = np.zeros_like(self.root_counts)
+            contrast[list(left.members)] = math.sqrt(mass) / a
+            contrast[list(right.members)] = -math.sqrt(mass) / b
+            contrast *= self.root_counts
+            projection = self.directions.T @ contrast
+            unexplained = 0.0
+            if len(projection) < len(contrast) - 1:
+                remainder = contrast - self.directions @ projection
+                unexplained = remainder @ remainder
+            ratio = self.power / (variance + directional * self.power)
+            loss = directional * ratio
+            weights = projection**2
+            denominator = unexplained + weights @ kept
+            energy = (len(contrast) - 1) * (weights @ ratio) / denominator
+            increment = (weights @ (kept * loss)) / denominator
+            dimension = untouched + kept.sum() + increment
+            second = (weights @ (kept**2 * loss)) / denominator
+            fisher = 0.5 * (untouched + kept @ kept + 2.0 * second + increment**2)
+            lack = max(0.0, 1.0 - (sum(along) + iso) / ((a + b) * variance))
+            excess = max(0.0, (energy - (a + b) * lack) / dimension - 1.0)
+            units = a + b + 1
+            gain = units * math.log1p(excess / units) - math.log1p(excess)
+            entropy = math.lgamma(a + b + 1) - math.lgamma(a + 1) - math.lgamma(b + 1)
+            innovation = float(np.logaddexp(0.0, fisher * spherical * gain - entropy)) / mass
+            field = self.scale_field
+            missing = 1.0 - (contrast @ field) ** 2 / (field @ field + 1.0 + self.rank)
+            delivered = (self.axes @ delta) * (kept / denominator)
+            phase = self.variance / (2.0 * fisher * self.rank) * mass * float(delivered @ delivered) / variance**2
+            shape, off = _shape_moments(scatter, self.axes)
+            update = np.sqrt(kept * loss / denominator) * projection
+            response = kept[:, None] * shape + np.outer(update, update @ shape)
+            seen = 2.0 * np.sum(response * shape) - np.sum(response * response.T)
+            tiny = np.finfo(float).tiny
+            gap = max(-math.expm1(-phase) + math.exp(-phase) * (trace**2 / square * (off + seen)), tiny)
+            memory = math.log(max(2.0 - gap, tiny)) - math.log(gap)
         resolved = precision + prior - distance - spread - innovation
         def _reach_lazy(l=left, r=right, ax=axis, al=along, bg=self):
             lon = l.count * _stretched_py(l, al[0]) + r.count * _stretched_py(r, al[1])
@@ -654,7 +719,7 @@ def _whitened_concentration(parts, whitening, radii, fourth, need_var):
     for i_b, part in enumerate(parts):
         tot_r = radii[i_b]
         m_c = part.count
-        if m_c <= 1 or tot_r == 0.0:
+        if m_c <= 1 or part.trace() == 0.0 or tot_r == 0.0:
             continue
         if part.factor is not None:
             if len(part.factor):
@@ -1184,7 +1249,15 @@ def _frontier(links, volume, inside=None):
             yield i, j
 
 
-def coarsen(x, eigenvalues, owner, z, w, energy, variation, clock, state=None):
+def _dest_share(q_ij, ext_i, ext_j):
+    """Conditional probability 2 Q_ij / (ext_i + ext_j) that a leaving step traverses (i, j)."""
+    if q_ij <= 0.0:
+        return 1.0
+    other = max(0.0, ext_i - q_ij) + max(0.0, ext_j - q_ij)
+    return 1.0 / (1.0 + other / (2.0 * q_ij))
+
+
+def coarsen(x, eigenvalues, owner, z, w, energy, variation, clock, state=None, pilot=None):
     """Merge the strongest contact without an interface until every contact shows one."""
     group = _groups(z)
     k = len(group)
@@ -1195,8 +1268,54 @@ def coarsen(x, eigenvalues, owner, z, w, energy, variation, clock, state=None):
         if i != j:
             links[i][j] = value
     if not any(links):
-        return z, 0, []  # no adjacent pair anywhere in the graph
-    parts, background = _background(x, eigenvalues, z, owner, quotient, volume, w, state=state)
+        return z, 0, []
+
+    use_pilot = pilot is not None and int(pilot.max()) + 1 < k
+    if use_pilot:
+        d = len(eigenvalues)
+        parts = [None] * k
+        for i_b, block in _blocks(x, z, owner):
+            mean = block.mean(axis=0)
+            delta = block - mean
+            radius2 = np.einsum("ij,ij->i", delta, delta)
+            radial = delta.T @ (radius2 - radius2.mean())
+            if len(block) < d:
+                factor = delta if len(block) > 1 else np.empty((0, d), dtype=np.float64)
+                part = _Moments(len(block), mean, None, radial=radial, factor=factor)
+            else:
+                part = _Moments(len(block), mean, delta.T @ delta, radial=radial)
+            parts[i_b] = part if parts[i_b] is None else parts[i_b].join(part)
+        for i_b, part in enumerate(parts):
+            part.members = (i_b,)
+        part_of = z[owner[x.order]]
+        order_fine = np.argsort(part_of, kind="stable")
+        start_fine = np.r_[0, np.cumsum(np.bincount(part_of, minlength=k))]
+        init_counts = np.array([part.count for part in parts], dtype=np.float64)
+        q0 = contract(w, pilot)
+        vol0 = np.asarray(q0.sum(axis=1)).ravel()
+        parts0, bg0 = _background(x, eigenvalues, pilot, owner, q0, vol0, w, state=state)
+        fine_to_pilot = np.zeros(k, dtype=np.int32)
+        fine_to_pilot[z] = pilot
+        counts0 = np.array([part.count for part in parts0], dtype=np.float64)
+        inv_root_c0 = 1.0 / np.sqrt(counts0)
+        lm0 = bg0.local_model
+        lm_fine = dict(lm0)
+        lm_fine["vol0"] = volume.copy()
+        lm_fine["pi0"] = volume / volume.sum()
+        lm_fine["diff0"] = lm0["diff0"][fine_to_pilot]
+        lm_fine["var0"] = lm0["var0"][fine_to_pilot]
+        lm_fine["contr0"] = lm0["contr0"][fine_to_pilot]
+        lm_fine["mod_of_cand"] = lm0["mod_of_cand"][fine_to_pilot]
+        background = _Background(
+            bg0.variance, bg0.rank, bg0.spectrum, lm_fine,
+            bg0.root_counts, bg0.directions, bg0.power, bg0.axes, bg0.scale_field,
+            (x, order_fine, start_fine),
+            pilot_map=(fine_to_pilot, init_counts, inv_root_c0),
+        )
+    else:
+        fine_to_pilot = None
+        parts, background = _background(x, eigenvalues, z, owner, quotient, volume, w, state=state)
+
     log_clock = math.log(clock)
     generation, node, merges = list(range(k)), list(range(k)), []
     tested, faces = {}, {}
@@ -1230,97 +1349,128 @@ def coarsen(x, eigenvalues, owner, z, w, energy, variation, clock, state=None):
                 out.add(i)
         return out
 
-    def shared():
-        """The contact that opens most once other blocks, as long as they are open themselves, conduct as well."""
-        inside = {i for i in range(k) if parts[i] is not None}
-        while True:
-            among = [{j: c for j, c in row.items() if j in inside} if i in inside else {} for i, row in enumerate(links)]
-            total = np.array([sum(row.values()) for row in among])
-            overlap, reach_arr, home, wide = np.full(k, -math.inf), np.full(k, -math.inf), np.full(k, -1), []
-            for i in inside:
-                home[i] = i
-            for t, (i, j) in enumerate(_frontier(links, volume, inside)):
-                home[home == home[j]] = home[i]
-                here = contact(i, j)
-                own = here.overlap()
-                overlap[i], overlap[j] = max(overlap[i], own), max(overlap[j], own)
-                direct = among[i][j]
-                leaving = direct / min(volume[i], volume[j])
-                margin = here.margin(leaving)
-                if here._reach_cache is not None:
-                    reach_arr[i] = max(reach_arr[i], here._reach_cache)
-                    reach_arr[j] = max(reach_arr[j], here._reach_cache)
-                a, b = max(0.0, total[i] - direct), max(0.0, total[j] - direct)
-                if a * b > 0.0 and here.margin(leaving, math.log1p(a * b / (a + b) / direct)) >= 0.0:
-                    margin = here.margin(leaving, math.log(_dc_bypass(among, i, j, total)))
-                if margin >= 0.0:
-                    wide.append((margin, -t, i, j))
-            if not wide:
-                return None
-            first = sorted({idx for _, _, a, b in wide for idx in (a, b)})
-            out = closed(first, home, overlap, reach_arr, total) or closed(sorted(inside - set(first)), home, overlap, reach_arr, total)
-            if not out:
-                margin, _, i, j = max(wide)
-                return i, j, margin
-            inside -= out
+    def run_phase(same_pilot_only):
+        apply_dest = not same_pilot_only
 
-    while True:
-        forest = list(_frontier(links, volume))
-        for i, j in forest:
-            here = contact(i, j)
-            margin = here.margin(links[i][j] / min(volume[i], volume[j]))
-            if margin >= 0.0:
+        def active_links():
+            if not same_pilot_only:
+                return links
+            return [
+                {j: c for j, c in row.items() if fine_to_pilot[j] == fine_to_pilot[i]}
+                for i, row in enumerate(links)
+            ]
+
+        def shared():
+            inside = {i for i in range(k) if parts[i] is not None}
+            while True:
+                cur_l = active_links()
+                among = [{j: c for j, c in row.items() if j in inside} if i in inside else {} for i, row in enumerate(cur_l)]
+                total = np.array([sum(row.values()) for row in among])
+                overlap, reach_arr, home, wide = np.full(k, -math.inf), np.full(k, -math.inf), np.full(k, -1), []
+                for i in inside:
+                    home[i] = i
+                for t, (i, j) in enumerate(_frontier(cur_l, volume, inside)):
+                    home[home == home[j]] = home[i]
+                    here = contact(i, j)
+                    direct = among[i][j]
+                    df = _dest_share(direct, total[i], total[j]) if apply_dest else 1.0
+                    own = here.overlap(df)
+                    overlap[i], overlap[j] = max(overlap[i], own), max(overlap[j], own)
+                    leaving = direct / min(volume[i], volume[j])
+                    margin = here.margin(leaving, 0.0, df)
+                    if here._reach_cache is not None:
+                        reach_arr[i] = max(reach_arr[i], here._reach_cache)
+                        reach_arr[j] = max(reach_arr[j], here._reach_cache)
+                    a, b = max(0.0, total[i] - direct), max(0.0, total[j] - direct)
+                    if a * b > 0.0:
+                        w_hi = math.log1p(a * b / (a + b) / direct)
+                        df_hi = _dest_share(direct * math.exp(w_hi), total[i], total[j]) if apply_dest else 1.0
+                        if here.margin(leaving, w_hi, df_hi) >= 0.0:
+                            eff_ratio = _dc_bypass(among, i, j, total)
+                            eff_q = max(direct, direct * eff_ratio)
+                            w_real = math.log(eff_q / direct)
+                            df_real = _dest_share(eff_q, total[i], total[j]) if apply_dest else 1.0
+                            margin = here.margin(leaving, w_real, df_real)
+                    if margin >= 0.0:
+                        wide.append((margin, -t, i, j))
+                if not wide:
+                    return None
+                first = sorted({idx for _, _, a, b in wide for idx in (a, b)})
+                out = closed(first, home, overlap, reach_arr, total) or closed(sorted(inside - set(first)), home, overlap, reach_arr, total)
+                if not out:
+                    margin, _, i, j = max(wide)
+                    return i, j, margin
+                inside -= out
+
+        while True:
+            cur_l = active_links()
+            forest = list(_frontier(cur_l, volume))
+            if not forest:
                 break
-        else:
-            found = None
-            soon = {}
-            for pair in forest:
-                for i in pair:
-                    if i not in soon:
-                        sh = sum(links[i].values()) / volume[i]
-                        if sh * math.pi**2 / 3.0 >= 1.0:
-                            soon[i] = sh
-            if soon:
-                scores_l = {}
-                for i, sh in soon.items():
-                    others = [j for j in range(k) if j != i and parts[j] is not None]
-                    if not others:
-                        continue
-                    rest_members = frozenset(b for j in others for b in parts[j].members)
-                    key = generation[i], rest_members
-                    if key not in faces:
-                        rest_sites = np.concatenate([group[j] for j in others])
-                        faces[key] = _pair(w, energy, variation, group[i], rest_sites)
-                    lv = sh / (1.0 + faces[key][0])
-                    if lv > 0.0:
-                        scores_l[i] = math.log(lv * math.pi**2 / 3.0)
-                best_m, best_t = -math.inf, None
-                for t, (i, j) in enumerate(forest):
-                    if i in scores_l and j in scores_l:
-                        m_l = min(scores_l[i], scores_l[j])
-                        if m_l > best_m or (m_l == best_m and best_t is not None and t < best_t):
-                            best_m, best_t = m_l, t
-                if best_m >= 0.0 and best_t is not None:
-                    found = (*forest[best_t], best_m)
-            if found is None:
-                found = shared()
-            if found is None:
-                break
-            i, j, margin = found
-        merges.append((node[i], node[j], 0.0 if margin == 0.0 else margin))
-        node[i] = k + len(merges) - 1
-        generation[i] = k + len(merges)
-        group[i] = np.concatenate((group[i], group[j]))
-        group[j] = None
-        parts[i] = parts[i].join(parts[j])
-        parts[j] = None
-        volume[i] += volume[j]
-        links[i].pop(j, None)
-        links[j].pop(i, None)
-        for t, weight in links[j].items():
-            del links[t][j]
-            links[i][t] = links[t][i] = links[i].get(t, 0.0) + weight
-        links[j].clear()
+            row_sums = [sum(row.values()) for row in cur_l]
+            for i, j in forest:
+                here = contact(i, j)
+                df = _dest_share(cur_l[i][j], row_sums[i], row_sums[j]) if apply_dest else 1.0
+                margin = here.margin(cur_l[i][j] / min(volume[i], volume[j]), 0.0, df)
+                if margin >= 0.0:
+                    break
+            else:
+                found = None
+                soon = {}
+                for pair in forest:
+                    for i in pair:
+                        if i not in soon:
+                            sh = sum(cur_l[i].values()) / volume[i]
+                            if sh * math.pi**2 / 3.0 >= 1.0:
+                                soon[i] = sh
+                if soon:
+                    scores_l = {}
+                    for i, sh in soon.items():
+                        others = [
+                            j for j in range(k)
+                            if j != i and parts[j] is not None and (not same_pilot_only or fine_to_pilot[j] == fine_to_pilot[i])
+                        ]
+                        if not others:
+                            continue
+                        rest_members = frozenset(b for j in others for b in parts[j].members)
+                        key = generation[i], rest_members
+                        if key not in faces:
+                            rest_sites = np.concatenate([group[j] for j in others])
+                            faces[key] = _pair(w, energy, variation, group[i], rest_sites)
+                        lv = sh / (1.0 + faces[key][0])
+                        if lv > 0.0:
+                            scores_l[i] = math.log(lv * math.pi**2 / 3.0)
+                    best_m, best_t = -math.inf, None
+                    for t, (i, j) in enumerate(forest):
+                        if i in scores_l and j in scores_l:
+                            m_l = min(scores_l[i], scores_l[j])
+                            if m_l > best_m or (m_l == best_m and best_t is not None and t < best_t):
+                                best_m, best_t = m_l, t
+                    if best_m >= 0.0 and best_t is not None:
+                        found = (*forest[best_t], best_m)
+                if found is None:
+                    found = shared()
+                if found is None:
+                    break
+                i, j, margin = found
+            merges.append((node[i], node[j], 0.0 if margin == 0.0 else margin))
+            node[i] = k + len(merges) - 1
+            generation[i] = k + len(merges)
+            group[i] = np.concatenate((group[i], group[j]))
+            group[j] = None
+            parts[i] = parts[i].join(parts[j])
+            parts[j] = None
+            volume[i] += volume[j]
+            links[i].pop(j, None)
+            links[j].pop(i, None)
+            for t, weight in links[j].items():
+                del links[t][j]
+                links[i][t] = links[t][i] = links[i].get(t, 0.0) + weight
+            links[j].clear()
+
+    if use_pilot:
+        run_phase(same_pilot_only=True)
+    run_phase(same_pilot_only=False)
 
     result = np.empty_like(z)
     for label, rows in enumerate(r for r in group if r is not None):

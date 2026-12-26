@@ -40,3 +40,17 @@ extern "C" int fissure_device_propose(i64 n, const i64* ptr, const u16* col, con
     std::copy(z.begin(), z.end(), labels);
   });
 }
+
+extern "C" int fissure_refine(i64 n, const i64* ptr, const u16* col, const double* w, const i32* pilot, i32* labels, int threads) {
+  return guard([&] {
+    const Labels z = refine(Csr{n, ptr, col, w}, pilot, threads);
+    std::copy(z.begin(), z.end(), labels);
+  });
+}
+
+extern "C" int fissure_device_refine(i64 n, const i64* ptr, const u16* col, const double* w, const i32* pilot, i32* labels, int threads) {
+  return guard([&] {
+    const Labels z = refine(Csr{n, ptr, col, w}, pilot, threads, true);
+    std::copy(z.begin(), z.end(), labels);
+  });
+}

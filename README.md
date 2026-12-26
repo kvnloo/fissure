@@ -1,4 +1,4 @@
-# FISSURE (v0.16.1)
+# FISSURE (v0.17.0)
 
 **Zero-tuning, GPU-accelerated hierarchical clustering with calibrated null rejection.**
 
@@ -10,7 +10,7 @@ FISSURE (`fissure-cluster`) replaces resolution-parameter clustering such as Lei
 
 ![FISSURE benchmark overview](docs/fig1_benchmark_overview.png)
 
-*Figure 1: FISSURE v0.16.0 null calibration, rare-cell recovery, hierarchy consistency, and real-atlas accuracy against zero-tuning and swept incumbents.*
+*Figure 1: FISSURE v0.17.0 null calibration, rare-cell recovery, hierarchy consistency, and real-atlas accuracy against zero-tuning and swept incumbents. Panel B counts are from v0.16.0, the last release run on that full set.*
 
 ## Why FISSURE?
 
@@ -24,6 +24,12 @@ FISSURE (`fissure-cluster`) replaces resolution-parameter clustering such as Lei
 FISSURE builds an adaptive reversible contact graph at local empty-ball scale, proposes candidate groups by spectral sweep, and greedily merges any pair whose diffusion separation fails an analytical likelihood and unimodal-spread test against a localized background.
 
 The full mathematical derivation is in [METHOD.md](METHOD.md).
+
+### What's new in v0.17.0
+
+- **Scale-free rare-population discovery (+14.6 pp Open17 rare F1, zero new constants):** Refines coarse pilot blocks via a self-stopping Dirichlet neighbor-copy risk sweep against the exact bivariate Gaussian copula, decouples the nuisance background onto the fixed pilot via an exact rank-2 Woodbury downdate, verifies sub-splits inside their pilot parent first, and weights separate-origin odds by conditional exit-destination probability.
+- **Major real single-cell rare-cell wins with zero null regressions:** Across the 17 open single-cell benchmarks, mean rare-group F1 rises from 0.427 to 0.573 (ahead of matched open-suite Leiden default 0.497 and PhenoGraph 0.464): 0.2% spiked blood cells jump from 0.273 to 0.876, mouse retina rises from 0.143 to 0.236 (ARI 0.894 → 0.902), and Drosophila 57k rises from 0.338 to 0.372 (ARI 0.252 → 0.263), lifting overall open-17 composite from 0.773 to 0.783 and macro-F1 from 0.769 to 0.794 with zero per-dataset ARI drops and zero null regressions across all 5 null classes.
+- **Real-atlas rare-F1 gains and honest full-sample ARI tradeoff:** Across the 9 atlases below, mean rare-group F1 rises from 0.531 to 0.558 (Hydra rare F1 jumps 0.563 → 0.728, Hydra ARI 0.645 → 0.660) and mean macro-F1 rises from 0.633 to 0.638. Mean full-sample ARI shifts from 0.533 to 0.523, driven by human heart full-sample ARI (0.256 → 0.163; 99%-subsample median is essentially flat at 0.164 → 0.162), human lung (0.484 → 0.472), and MNIST (0.918 → 0.913), while PBMC 3k (0.938), Fashion-MNIST (0.468), and human immune (0.427) hold parity.
 
 ### What's new in v0.16.1
 
@@ -133,17 +139,17 @@ It also passes 0/15 shuffled PBMC 68k, 7/7 disconnected stacks, and 30/30 trache
 
 Datasets marked † were held out in v0.1.0 (candidates in later releases were evaluated on them before locking); accuracy numbers are read programmatically from [benchmarks/final_scorecard.json](benchmarks/final_scorecard.json).
 
-| Dataset (N, true K) | FISSURE v0.16.1 (L4 GPU / 8c CPU) | Leiden (res=1.0) | Leiden sweep (0.2–5.0) ARI | Louvain | PhenoGraph | HDBSCAN |
+| Dataset (N, true K) | FISSURE v0.17.0 (L4 GPU) | Leiden (res=1.0) | Leiden sweep (0.2–5.0) ARI | Louvain | PhenoGraph | HDBSCAN |
 |---|---:|---:|---:|---:|---:|---:|
-| MNIST digits (70,000, 10) | K=10, ARI 0.918, NMI 0.905 (2.27s / 3.02s) | K=13, ARI 0.850, NMI 0.886 (10.97s) | 0.262–0.905 | ARI 0.785 | — | ARI 0.052 (83% noise) |
-| Fashion-MNIST (70,000, 10) | K=9, ARI 0.468, NMI 0.665 (3.67s / 2.99s) | K=23, ARI 0.387, NMI 0.604 (10.31s) | 0.142–0.467 | ARI 0.412 | — | ARI 0.026 (35% noise) |
-| Human immune (33,506, 16) | K=39, ARI 0.426, NMI 0.693, rF1 0.727 (1.69s / 1.30s) | K=39, ARI 0.282, NMI 0.639 (5.01s) | 0.168–0.386 | ARI 0.298 | ARI 0.318 (18.5s) | ARI 0.269 (36% noise) |
-| Human heart (60,668, 66) | K=37, ARI 0.256, NMI 0.586, rF1 0.252 (2.40s / 3.24s) | K=43, ARI 0.081, NMI 0.563 (8.31s) | 0.039–0.252 | ARI 0.082 | — | ARI 0.577 (28% noise) |
-| Hydra atlas (22,707, 38) | K=30, ARI 0.645, NMI 0.839, rF1 0.563 (1.38s / 0.96s) | K=37, ARI 0.611, NMI 0.823 (3.01s) | 0.367–0.617 | ARI 0.621 | ARI 0.611 (13.7s) | ARI 0.134 (52% noise) |
-| Human pancreas † (16,382, 14) | K=26, ARI 0.435, NMI 0.704, rF1 0.420 (0.79s / 0.46s) | K=31, ARI 0.296, NMI 0.665 (3.17s) | 0.158–0.411 | ARI 0.316 | ARI 0.314 (9.4s) | ARI 0.111 (43% noise) |
-| Human lung † (32,472, 17) | K=36, ARI 0.484, NMI 0.726, rF1 0.804 (1.81s / 1.23s) | K=41, ARI 0.427, NMI 0.734 (4.48s) | 0.224–0.484 | ARI 0.416 | ARI 0.387 (18.1s) | ARI 0.214 (40% noise) |
-| PBMC 3k † (2,638, 8) | K=8, ARI 0.938, NMI 0.919, rF1 0.929 (0.28s / 0.09s) | K=8, ARI 0.928, NMI 0.901, rF1 0.929 (0.36s) | 0.141–0.928 | ARI 0.914 | ARI 0.937 (3.3s) | ARI 0.000 (100% noise) |
-| Paul15 myeloid † (2,730, 19) | K=6, ARI 0.231, NMI 0.510, rF1 0.022 (0.29s / 0.10s) | K=10, ARI 0.365, NMI 0.577 (0.39s) | 0.169–0.365 | ARI 0.335 | ARI 0.340 (4.3s) | ARI 0.238 (24% noise) |
+| MNIST digits (70,000, 10) | K=11, ARI 0.913, NMI 0.901 (3.20s) | K=13, ARI 0.850, NMI 0.886 (10.97s) | 0.262–0.905 | ARI 0.785 | — | ARI 0.052 (83% noise) |
+| Fashion-MNIST (70,000, 10) | K=9, ARI 0.468, NMI 0.665 (5.18s) | K=23, ARI 0.387, NMI 0.604 (10.31s) | 0.142–0.467 | ARI 0.412 | — | ARI 0.026 (35% noise) |
+| Human immune (33,506, 16) | K=39, ARI 0.427, NMI 0.693, rF1 0.727 (2.08s) | K=39, ARI 0.282, NMI 0.639 (5.01s) | 0.168–0.386 | ARI 0.298 | ARI 0.318 (18.5s) | ARI 0.269 (36% noise) |
+| Human heart (60,668, 66) | K=44, ARI 0.163, NMI 0.573, rF1 0.276 (5.32s) | K=43, ARI 0.081, NMI 0.563 (8.31s) | 0.039–0.252 | ARI 0.082 | — | ARI 0.577 (28% noise) |
+| Hydra atlas (22,707, 38) | K=34, ARI 0.660, NMI 0.844, rF1 0.728 (1.83s) | K=37, ARI 0.611, NMI 0.823 (3.01s) | 0.367–0.617 | ARI 0.621 | ARI 0.611 (13.7s) | ARI 0.134 (52% noise) |
+| Human pancreas † (16,382, 14) | K=27, ARI 0.434, NMI 0.703, rF1 0.420 (1.23s) | K=31, ARI 0.296, NMI 0.665 (3.17s) | 0.158–0.411 | ARI 0.316 | ARI 0.314 (9.4s) | ARI 0.111 (43% noise) |
+| Human lung † (32,472, 17) | K=39, ARI 0.472, NMI 0.720, rF1 0.804 (2.33s) | K=41, ARI 0.427, NMI 0.734 (4.48s) | 0.224–0.484 | ARI 0.416 | ARI 0.387 (18.1s) | ARI 0.214 (40% noise) |
+| PBMC 3k † (2,638, 8) | K=8, ARI 0.938, NMI 0.919, rF1 0.929 (0.39s) | K=8, ARI 0.928, NMI 0.901, rF1 0.929 (0.36s) | 0.141–0.928 | ARI 0.914 | ARI 0.937 (3.3s) | ARI 0.000 (100% noise) |
+| Paul15 myeloid † (2,730, 19) | K=6, ARI 0.231, NMI 0.510, rF1 0.022 (0.39s) | K=10, ARI 0.365, NMI 0.577 (0.39s) | 0.169–0.365 | ARI 0.335 | ARI 0.340 (4.3s) | ARI 0.238 (24% noise) |
 
 ### Megascale (H100 / L4 GPU) and online prediction (L4 GPU, FISSURE v0.16.0)
 
@@ -157,16 +163,16 @@ Datasets marked † were held out in v0.1.0 (candidates in later releases were e
 | `predict()` on MNIST, 11,211 unseen cells | 93,713 cells/s; test ARI 0.953; OOD AUROC 0.949 | 0.120 s | — |
 | `predict()` on Hydra, 4,348 unseen cells | 48,694 cells/s; test ARI 0.578; OOD AUROC 0.964 | 0.089 s | — |
 
-## Known limitations (v0.16.1)
+## Known limitations (v0.17.0)
 
-- **Ultra-rare real spikes & closely related OOD pairs:** On real blood cells spiked at 0.2% (20 of 10,040 cells), rare-group F1 is 0.27 (vs. 0.97 at 0.5% and 0.76–0.88 on airway ionocytes/tuft/neuroendocrine cells); OOD novelty AUROC is 0.964 on Hydra and 0.949 on MNIST, and 0.785 averaged across five closely related blood-subtype pairs.
+- **Ultra-rare dense-atlas subtypes & closely related OOD pairs:** Real 0.2% blood-cell spikes now reach 0.88 rare-group F1 (up from 0.27 in v0.16.1; 0.97 at 0.5%), while densely overlapping multi-lineage atlases (retina 0.24, Drosophila 0.37) still leave rare-subtype headroom; OOD novelty AUROC is 0.964 on Hydra and 0.949 on MNIST, and 0.849 averaged across five closely related blood-subtype pairs.
 - **GPU VRAM & host page-cache RSS:** GPU-resident caching speeds up large fits up to 2.85× at higher VRAM (0.58–2.34 GiB at 1M–10M; 11.34 GiB grouped and 20.84 GiB connected at 100M on an L4). On 32 GiB hosts, mapped page-cache RSS rises on grouped 20M/100M (3.47/16.38 GiB) and is reclaimed automatically under tighter RAM limits.
 - **Temporary spill on 100M mapped tables:** `CachedRanges` caches up to half of free GPU memory (~11 GiB on an L4); on 100M mapped tables (connected or grouped), overflow pages spill to a temporary file in `TMPDIR` (interleaved grouped tables also stage components), all unlinked on exit.
 - **Minor wall-time trades:** Four of 73 paired timings are >10% slower than v0.15.0 (3-rep means): 1,152D Gaussian on L4 (20.2 → 23.6 s, 0.85×), Fashion-MNIST (2.33 → 2.99 s, 0.78×) and gastrulation (7.08 → 8.08 s, 0.88×) on 8-core CPU, plus 10k isotropic Gaussian on L4 (0.76 → 1.17 s, 0.65×, from a 2.48 s cold first run vs. 0.50–0.53 s runs 2–3).
-- **Discrete, binary-count & shuffled-Zeisel nulls:** Equal-weight multi-column categorical tables drop 41 → 13/144 (21 → 6/144 expanded, 36 → 3/108 unseen), sparse `k-of-n` stays 5/432, and binary CD14 stays 11/30; shuffled Zeisel count-PCA tables show 6/15 false splits (0/5 at 5k, 1/5 at 10k, 5/5 at 35k).
+- **Discrete, binary-count & shuffled-Zeisel nulls:** Equal-weight multi-column categorical tables stay 2/24 on the four-grid spot suite (13/144 published), sparse `k-of-n` stays 8/36 on the 36-table spot suite (0/6 on 10,000 × 512 5-hot; 6/6 on 10,000 × 256 3-hot), and binary CD14 stays 1/10 (11/30 on 30 seeds); shuffled Zeisel count-PCA tables show 6/15 false splits (0/5 at 5k, 1/5 at 10k, 5/5 at 35k).
 - **Equidistant many-group mixtures:** On 432 synthetic 20–40-group equidistant mixtures (40–80D, 5–7 SD, equal or near-equal sizes), 70 merge further (mean ARI 0.7227 → 0.6839; K = 1 rises 93 → 112; 40 equal 80D groups at 6 SD merge to K = 1). Random-center mixtures (0/288), real-shaped mixtures (0/48), hubs (0/144), and all real atlases are unchanged.
-- **Human heart subsample stability:** Full-dataset human heart ARI stays 0.256 while 99%-subsample median ARI stays 0.164 (0 collapses).
-- **Open sensitive constants (7):** Seven dimensionless factors remain sensitive under 0.5×/2× sweeps (zero new in v0.16.1): both `0.5 * rank` factors, merge factor `3`, innovation `0.5`, prior `0.25`, noise `0.5`, and the `π²/3` strip-unit factor.
+- **Human heart full-sample vs. subsample ARI:** Full-dataset human heart ARI moves 0.256 → 0.163 in v0.17.0 (K = 37 → 44, rare F1 0.252 → 0.276), aligning closely with its 99%-subsample median ARI (0.164 → 0.162, 0 collapses).
+- **Open sensitive constants (7):** Seven dimensionless factors remain sensitive under 0.5×/2× sweeps (zero new in v0.17.0): both `0.5 * rank` factors, merge factor `3`, innovation `0.5`, prior `0.25`, noise `0.5`, and the `π²/3` strip-unit factor.
 
 <details>
 <summary>Fixed internal constants and modeling choices</summary>

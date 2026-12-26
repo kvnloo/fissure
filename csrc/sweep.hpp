@@ -8,7 +8,41 @@
 namespace fissure {
 
 // ----------------------------------------------------------- split rules
-enum class Rule { kModularity, kInformation };
+enum class Rule { kModularity, kInformation, kCopyRisk };
+
+// Standard normal inverse CDF (Acklam rational approximation + one Halley step on erfc -> < 1e-15).
+inline double normal_quantile(double p) {
+  constexpr double a1 = -3.969683028665376e+01, a2 = 2.209460984245205e+02, a3 = -2.759285104469687e+02;
+  constexpr double a4 = 1.383577518672690e+02, a5 = -3.066479806614716e+01, a6 = 2.506628277459239e+00;
+  constexpr double b1 = -5.447609879822406e+01, b2 = 1.615858368580409e+02, b3 = -1.556989798598866e+02;
+  constexpr double b4 = 6.680131188771972e+01, b5 = -1.328068155288572e+01;
+  constexpr double c1 = -7.784894002430293e-03, c2 = -3.223964580411365e-01, c3 = -2.400758277161838e+00;
+  constexpr double c4 = -2.549732539343734e+00, c5 = 4.374664141464968e+00, c6 = 2.938163982698783e+00;
+  constexpr double d1 = 7.784695709041462e-03, d2 = 3.224671290700398e-01, d3 = 2.445134137142996e+00;
+  constexpr double d4 = 3.754408661907416e+00;
+  constexpr double p_low = 0.02425, p_high = 1.0 - p_low;
+  double z = 0.0;
+  if (p < p_low) {
+    const double q = std::sqrt(-2.0 * std::log(p));
+    z = (((((c1 * q + c2) * q + c3) * q + c4) * q + c5) * q + c6) / ((((d1 * q + d2) * q + d3) * q + d4) * q + 1.0);
+  } else if (p <= p_high) {
+    const double q = p - 0.5, r = q * q;
+    z = (((((a1 * r + a2) * r + a3) * r + a4) * r + a5) * r + a6) * q / (((((b1 * r + b2) * r + b3) * r + b4) * r + b5) * r + 1.0);
+  } else {
+    const double q = std::sqrt(-2.0 * std::log(1.0 - p));
+    z = -(((((c1 * q + c2) * q + c3) * q + c4) * q + c5) * q + c6) / ((((d1 * q + d2) * q + d3) * q + d4) * q + 1.0);
+  }
+  // One Halley refinement step on Phi(z) = 0.5 * erfc(-z / sqrt(2)) for full IEEE-754 double accuracy.
+  constexpr double kInvSqrt2 = 0.70710678118654752440084436210485;
+  constexpr double kInvSqrt2Pi = 0.39894228040143267793994605993438;
+  const double err = 0.5 * std::erfc(-z * kInvSqrt2) - p;
+  const double pdf = kInvSqrt2Pi * std::exp(-0.5 * z * z);
+  if (pdf > 0.0) {
+    const double u = err / pdf;
+    z -= u / (1.0 + 0.5 * z * u);
+  }
+  return z;
+}
 
 // One group at a time: its softest mode, the order it implies, and the best
 // prefix of that order. All in one session of one team; sums run over fixed
@@ -109,6 +143,7 @@ class Sweep {
   // probability, which every relabelling of the vertices leaves unchanged; a
   // constant one has no direction to follow.
   bool prepare(const Member& me, const double* degree, double all, Rule rule, double& volume, double& norm) {
+    if (rule == Rule::kCopyRisk && n_ < 4) return false;
     each(me, 0, [&](i64 lo, i64 hi, Sums& s) {
       s[0] = s[1] = 0.0;
       for (i64 i = lo; i < hi; ++i) {
@@ -130,7 +165,7 @@ class Sweep {
     double* start = row(0);
     each(me, 1, [&](i64 lo, i64 hi, Sums& s) {
       for (i64 i = lo; i < hi; ++i) {
-        diag_[i] = local_[i] / degree[i];
+        diag_[i] = (rule == Rule::kCopyRisk) ? 1.0 : (local_[i] / degree[i]);
         root_[i] = std::sqrt(degree[i] / volume);
         inverse_[i] = 1.0 / std::sqrt(degree[i]);
         bend_[i] = root_[i] * (diag_[i] - r) * bend;
@@ -251,7 +286,10 @@ class Sweep {
         for (int k = 0; k < kept; ++k) std::copy_n(mixed[k], hi - lo, row(k) + lo);
         std::copy_n(row(m) + lo, hi - lo, row(kept) + lo);
       });
-      if (done) return;
+      if (done) {
+        if (!me.rank) eigenvalue_ = value[0];
+        return;
+      }
       std::fill(h.begin(), h.end(), 0.0);
       for (int k = 0; k < kept; ++k) {
         h[static_cast<std::size_t>(k * m + k)] = value[static_cast<std::size_t>(k)];
@@ -265,6 +303,13 @@ class Sweep {
   // the ranks of its neighbours.
   i64 split(const Member& me, const double* degree, double all, Rule rule, double volume, i32* order) {
     if (!me.rank) {
+      if (rule == Rule::kCopyRisk) {
+        double skew = 0.0;
+        for (i64 i = 0; i < n_; ++i) skew += degree[i] * mode_[i] * mode_[i] * mode_[i];
+        if (skew < 0.0) {
+          for (i64 i = 0; i < n_; ++i) mode_[i] = -mode_[i];
+        }
+      }
       std::pair<u64, i32>*from = order_.data(), *to = other_.data();
       sort_values(mode_.data(), n_, from, to);
       if (from != order_.data()) order_.swap(other_);
@@ -289,6 +334,7 @@ class Sweep {
       }
     });
     if (me.rank) return 0;
+    if (rule == Rule::kCopyRisk) return by_copy_risk(degree, volume, order);
     return rule == Rule::kInformation ? by_information(degree, all, volume, order) : by_modularity(degree, all, volume, order);
   }
 
@@ -335,6 +381,61 @@ class Sweep {
       if (gain > best) {
         best = gain;
         end = t + 1;
+      }
+    }
+    return end;
+  }
+
+  // Exact stationary neighbor-copy squared-error risk gain over the continuous
+  // bivariate Gaussian-copula forecast at the mode's own lag-1 correlation rho = 1 - lambda_0.
+  i64 by_copy_risk(const double* degree, double volume, const i32* order) const {
+    const double rho = 1.0 - eigenvalue_;
+    if (!(0.5 < rho && rho < 1.0 + 1e-9) || n_ < 4) return 0;
+    const double rho_c = std::min(rho, 1.0 - 1e-12);
+    const double alpha = std::asin(rho_c);
+    // 12-point Gauss-Legendre quadrature on [0, 1] for Plackett/Sheppard copula integral (< 1e-14 error).
+    static constexpr double kT[12] = {
+        0.009219682876640374, 0.047941371814762570, 0.115048662902847644, 0.206341022856691287,
+        0.316084250500909887, 0.437383295744265549, 0.562616704255734451, 0.683915749499090113,
+        0.793658977143308713, 0.884951337097152356, 0.952058628185237430, 0.990780317123359626};
+    static constexpr double kW[12] = {
+        0.023587668193255914, 0.053469662997659215, 0.080039164271673114, 0.101583713361532961,
+        0.116746268269177401, 0.124573522906701395, 0.124573522906701395, 0.116746268269177401,
+        0.101583713361532961, 0.080039164271673114, 0.053469662997659215, 0.023587668193255914};
+    constexpr double kInvTwoPi = 0.15915494309189533576888376337251;
+    double inv_1pu[12], wt[12];
+    for (int q = 0; q < 12; ++q) {
+      inv_1pu[q] = 1.0 / (1.0 + std::sin(alpha * kT[q]));
+      wt[q] = (alpha * kInvTwoPi) * kW[q];
+    }
+    double total_local = 0.0;
+    for (i64 i = 0; i < n_; ++i) total_local += local_[i];
+    double left = 0.0, right = volume, left_l = 0.0, cut = 0.0, best = 0.0;
+    i64 end = 0;
+    for (i64 t = 0; t + 1 < n_; ++t) {
+      const i32 i = order[t];
+      left += degree[i];
+      right -= degree[i];
+      left_l += local_[i];
+      cut += diag_[i];
+      if (t < 1 || t > n_ - 3 || left <= 0.0 || right <= 0.0) continue;
+      const double p = left / volume, q = right / volume;
+      const double pq = p * q;
+      const double right_l = total_local - left_l;
+      const double r_emp = q * (left_l / left) + p * (right_l / right) - cut / (volume * pq);
+      if (!(r_emp > 0.5)) continue;
+      const double pc = std::min(1.0 - 1e-12, std::max(1e-12, p));
+      const double z = normal_quantile(pc);
+      const double z2 = z * z;
+      double cov = 0.0;
+      for (int qi = 0; qi < 12; ++qi) cov += wt[qi] * std::exp(-z2 * inv_1pu[qi]);
+      const double r_cop = cov / (pc * (1.0 - pc));
+      if (r_emp > r_cop) {
+        const double gain = pq * (r_emp - r_cop);
+        if (gain > best) {
+          best = gain;
+          end = t + 1;
+        }
       }
     }
     return end;
@@ -412,7 +513,10 @@ class Sweep {
       Gpu::check(gpu.upload(x.h, h, 8 * (m * m + kept * size), stream));
       void* args[] = {&x, &size, &kept};
       gpu.run(Gpu::kModeMix, stream, x.blocks, 1, 0, args);
-      if (done) break;
+      if (done) {
+        eigenvalue_ = value[0];
+        break;
+      }
       have = keep;
     }
     Gpu::check(gpu.download(host, x.wide, 8 * n, stream));
@@ -426,6 +530,7 @@ class Sweep {
   Csr a_;
   i64 n_ = 0, blocks_ = 0;
   int basis_ = 0;
+  double eigenvalue_ = 0.0;
   std::vector<i64> load_;
   std::vector<Sums> sums_[2];
   std::vector<double> local_, diag_, root_, inverse_, bend_, mode_;

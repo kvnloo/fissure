@@ -26,7 +26,7 @@ from scipy import sparse
 
 from ._graph import _build_graph, _contacts, graph, shell
 from ._knn import CAPACITY, query_knn, resolve_device
-from ._propose import contract, propose
+from ._propose import contract, propose, refine
 from ._stats import coarsen
 from ._support import Rows, _QR_TILE, _read, quadrature, tiles
 
@@ -864,9 +864,10 @@ def _fit_cc_from_knn_worker(payload):
         x.order = order
         x.starts = starts
 
-        z_cand = propose(w, state)
+        z_pilot = propose(w, state)
+        z_cand = refine(w, z_pilot)
         candidates = int(z_cand.max()) + 1
-        z, comparisons, merges = coarsen(x, eigenvalues, owner, z_cand, w, energy, variation, clock, state=state)
+        z, comparisons, merges = coarsen(x, eigenvalues, owner, z_cand, w, energy, variation, clock, state=state, pilot=z_pilot)
         z, tree, leaf_mass, leaf_centres_norm, join_scores = _hierarchy(w, z, sites, count)
         cand_ref, cand_joins, cand_margins, cand_centres_norm = _fine_hierarchy_full(
             z_cand, merges, sites, count
@@ -1159,9 +1160,10 @@ class Fissure:
                 self._join_scores_ = join_scores
                 return self
 
-            z_cand = propose(w, state)
+            z_pilot = propose(w, state)
+            z_cand = refine(w, z_pilot)
             candidates = int(z_cand.max()) + 1
-            z, comparisons, merges = coarsen(x, eigenvalues, owner, z_cand, w, energy, variation, clock, state=state)
+            z, comparisons, merges = coarsen(x, eigenvalues, owner, z_cand, w, energy, variation, clock, state=state, pilot=z_pilot)
             z, tree, leaf_mass, leaf_centres_norm, join_scores = _hierarchy(w, z, sites, count)
             cand_ref, cand_joins, cand_margins, cand_centres_norm = _fine_hierarchy_full(z_cand, merges, sites, count)
             leaf_centres_raw = (leaf_centres_norm + mean) * unit + origin

@@ -374,6 +374,9 @@ inline void concentration(const Loader& load, const Block* block, i64 k, i64 d, 
         metric.apply(g.data(), d, threads);
       }
     }
+    double tr_g = 0.0;
+    for (i64 i = 0; i < side; ++i) tr_g += g[i * side + i];
+    if (tr_g == 0.0) return;
     for (double& v : g) v /= second[b];
     const double n = static_cast<double>(own.count), t2 = squared_norm(g.data(), side * side);
     const double expected = (1.0 + 2.0 * t2) * (n - 1.0) / (n + 1.0);

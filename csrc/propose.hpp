@@ -147,4 +147,34 @@ inline Labels propose(const Csr& g, const i64* state, int threads, bool device =
   }
 }
 
+
+// Self-stopping scale-free neighbor-copy risk refinement of a pilot partition.
+// Every accepted split puts >= 2 sites on both sides, so every child strictly
+// shrinks and terminates finitely without any fixed depth cap.
+inline Labels refine(const Csr& g, const i32* pilot, int threads, bool device = false) {
+  const i64 n = g.n;
+  std::vector<double> degree(static_cast<std::size_t>(n));
+  row_sums(g, degree.data(), threads);
+  double total = 0.0;
+  for (double v : degree) total += v;
+  Labels labels(pilot, pilot + n);
+  labels = components(g, labels, threads);
+  Workshop shop(n, threads);
+  Splitter splitter(threads, device);
+  std::vector<u8> open(static_cast<std::size_t>(label_count(labels)), 1);
+  for (;;) {
+    const Members members(labels.data(), n, label_count(labels));
+    const auto side = splitter.run(g, degree.data(), total, members, Rule::kCopyRisk, shop,
+                                   [&](i32 c) { return !open[static_cast<std::size_t>(c)]; });
+    Labels next = labels;
+    if (cut_off(side, next) == members.count()) return labels;
+    next = components(g, next, threads);
+    open.assign(static_cast<std::size_t>(label_count(next)), 0);
+    for (i64 i = 0; i < n; ++i) {
+      if (!side[static_cast<std::size_t>(labels[static_cast<std::size_t>(i)])].empty()) open[static_cast<std::size_t>(next[static_cast<std::size_t>(i)])] = 1;
+    }
+    labels = std::move(next);
+  }
+}
+
 }  // namespace fissure

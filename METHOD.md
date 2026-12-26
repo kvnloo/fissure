@@ -529,3 +529,40 @@ Version 0.16.0 adds zero new constants and keeps the v0.15.0 localized backgroun
 
 1. **Symmetric two-sided strip-unit leaving (`coarsen()` in `_native/_stats.py` and `_stats.py`):** Whenever no single spanning-forest pair merges directly, FISSURE inspects every forest endpoint $`i`$ whose total leaving share $`s_i = \sum_{j \ne i} L_{ij} / V_i`$ satisfies $`s_i \pi^2 / 3 \ge 1`$, evaluates its block-vs-rest resistance $`r_i`$ (`faces`), and scores $`m_i = \log(\frac{s_i}{1 + r_i} \cdot \frac{\pi^2}{3})`$. Before falling back to `shared()`, it merges the spanning-forest edge $`(i, j)`$ with the largest two-sided score $`\min(m_i, m_j) \ge 0`$ (breaking ties by forest order). Requiring both endpoints to exceed the uniform-strip leaving rate ensures that a small cluster or central hub never merges unilaterally into a closed neighbor (`0/144` hubs, `0/64` heavy-tailed mixtures, `0/288` random-center 20–60-group mixtures, `0/48` real-shaped mixtures, and all real atlases unchanged), while cutting false splits on independent categorical columns of equal weight `3.15×` (`41 → 13 / 144` published, `21 → 6 / 144` expanded, `36 → 3 / 108` fresh unseen) using only the existing v0.15.0 $`\pi^2 / 3`$ ratio. Its known geometric dual is a high-dimensional regular simplex of many equidistant groups of equal or near-equal size (20–40 groups at 5–7 SD in 40–80D: 70/432 worsen, mean ARI `0.7227 → 0.6839`, and 40 equal 80D groups at 6 SD can merge into one cluster).
 2. **GPU-resident page caching & batched CUDA execution:** Keeps single-connected and medium-scale tables resident in GPU memory (`20.84 GiB` VRAM for `100M × 50` single-connected on an L4, running `2.29×` faster: `281.4 → 123.0 s` across 3 alternating runs at `3.50×` lower host RSS `24.98 → 7.15 GiB`), while grouped mapped tables cache up to half of free GPU memory in `CachedRanges` (~11 GiB on an L4, matching `11.34 GiB` measured) and spill overflow pages to a temporary file in `TMPDIR` (unlinked on exit, running `100M × 50` 40-class `2.07×` faster: `540.3 → 261.3 s`, ARI 1.000). Verified bit-identical across `CPU == CUDA`, native vs. Python fallback, and `1M–3M`-row in-core vs. original/sorted/shuffled mapped layouts.
+
+
+---
+
+## v0.17.0 Additions: Scale-Free Rare Proposal Refinement, Fixed-Pilot Woodbury Innovation, Hierarchical Coarsening, and Exit-Destination Odds
+
+### 1. Scale-free neighbor-copy risk refinement (`csrc/sweep.hpp`, `csrc/propose.hpp`, `src/fissure/_propose.py`)
+
+Starting from the connected modularity/information-gain pilot partition $z_{\mathrm{pilot}}$, each pilot block $P$ with $|P| \ge 4$ is refined by solving the smallest non-trivial eigenpair $(\lambda_0, v_0)$ of the degree-normalized Dirichlet operator
+
+$$L_{\mathrm{copy}} = I - D^{-1/2} W_P D^{-1/2} + 2 r r^T, \qquad r_i = \sqrt{d_i / V_P},$$
+
+whose smallest eigenvalue satisfies $\lambda_0 = 1 - \rho$, where $\rho$ is the continuous lag-1 autocorrelation of the mode $f = D^{-1/2} v_0$ on the full reversible walk restricted to $P$. For every prefix bipartition $(A, B)$ along $f$ with at least two sites on each side and volume shares $(p, q)$, the empirical lag-1 binary indicator correlation is
+
+$$r_{\mathrm{emp}}(A, B) = q \frac{L_A}{V_A} + p \frac{L_B}{V_B} - \frac{W(A, B)}{V_P p q},$$
+
+and the continuous bivariate Gaussian-copula benchmark correlation at threshold $z = \Phi^{-1}(p)$ is evaluated to machine precision ($< 10^{-14}$) via 12-point Gauss-Legendre quadrature of Plackett's identity:
+
+$$r_{\mathrm{cop}}(p, \rho) = \frac{1}{2\pi p q} \int_0^{\rho} \frac{\exp(-z^2 / (1 + u))}{\sqrt{1 - u^2}} \, du.$$
+
+A prefix split is accepted when $r_{\mathrm{emp}} > 1/2$ and $r_{\mathrm{emp}} > r_{\mathrm{cop}}(p, \rho)$, maximizing half the stationary squared-error risk gain $p q (r_{\mathrm{emp}} - r_{\mathrm{cop}})$. Because every accepted split places at least two sites on each side, recursion strictly shrinks every child component and terminates finitely with zero depth cap.
+
+### 2. Decoupled fixed-pilot background via exact rank-2 Woodbury downdate
+
+Refining candidate granularity must not perturb the nuisance covariance estimator built from the coarse pilot partition $z_{\mathrm{pilot}}$. Holding the pilot contrast basis $M_0 \in \mathbb{R}^{k_0 \times d}$ fixed, any fine unit contrast $f$ projects out of $M_0$ via the rank-1 update $M_{-f} = M_0 - p g^T$, where $p = P_0^T f$ and $g = \sqrt{m}\,\Delta$. Its cross-product $M_{-f}^T M_{-f} = M_0^T M_0 + B S B^T$ is a symmetric rank-2 update with $B = [h, g]$, $h = M_0^T p$, and unconditionally nonsingular inverse coupling
+
+$$S^{-1} = \begin{pmatrix} -\|p\|^2 & -1 \\ -1 & 0 \end{pmatrix}.$$
+
+The resulting precision operator $A_{-f} = A_0 - E W_{\mathrm{cap}}^{-1} E^T$ ($E = A_0 B \in \mathbb{R}^{d \times 2}$) evaluates `energy`, `dimension`, `information`, and `seen` in $O(r^2 + d^2)$ time (reducing identically to the stock rank-1 formula whenever $f \in \mathrm{span}(P_0)$ and to $A_0$ whenever $p = 0$). Pilot block moments are assembled algebraically from fine children via the parallel-axis theorem in a single observation pass, preserving single-pass streamed/memory-mapped storage.
+
+### 3. Two-phase hierarchical intra-pilot coarsening and exit-destination odds
+
+Coarsening runs the exact same analytical interface test in two phases: first within split pilot blocks (collapsing spurious child sub-splits back into their pilot parent before cross-pilot bridges can over-merge adjacent clusters), then globally across all surviving blocks. In global coarsening, separate-origin log odds $B_1$ (`resolved`) are weighted by the conditional probability that a step leaving either endpoint traverses the tested contact $(i, j)$:
+
+$$p_{\mathrm{dest}}(i, j) = \min\!\left(1,\; \frac{2 Q_{ij}}{\mathrm{ext}_i + \mathrm{ext}_j}\right),$$
+
+which equals $1$ for any two halves of an isolated homogeneous population while cancelling shared-clade translation inflation between distinct rare subtypes abutting a multi-neighbor hub.

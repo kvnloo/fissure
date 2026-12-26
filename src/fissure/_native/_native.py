@@ -499,6 +499,12 @@ class Contacts:
         call("fissure_device_propose" if self.device else "fissure_propose", self.n, self.ptr, self.col, self.w, state, labels)
         return labels
 
+    def refine(self, pilot):
+        labels = np.empty(self.n, np.int32)
+        pilot_arr = np.ascontiguousarray(pilot, dtype=np.int32)
+        call("fissure_device_refine" if self.device else "fissure_refine", self.n, self.ptr, self.col, self.w, pilot_arr, labels)
+        return labels
+
     def quotient(self, labels):
         """Contacts between groups as (ptr, col, weight) rows."""
         k = int(labels.max()) + 1

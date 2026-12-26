@@ -1,18 +1,22 @@
 #!/usr/bin/env python
 """Draw the two benchmark plates shown in the README.
 
-    python benchmarks/make_figures.py                 # writes docs/fig1_*.png and docs/fig2_*.png
-    python benchmarks/make_figures.py --sync          # also refreshes the embedded release table
+    python benchmarks/make_figures.py                 # writes docs/fig1_*.png, and docs/fig2_*.png when it is due
+    python benchmarks/make_figures.py --sync --release-table PATH      # first refreshes the embedded release table
 
 Nothing is typed in by hand. Numbers come from three places:
 
-* final_scorecard.json   FISSURE results of this release (next to this script)
+* final_scorecard.json   FISSURE results of this release (next to this script). If the metrics file of
+                         the release is found (--metrics), a result given in both must be the same.
 * baselines_dev.json     Leiden, Louvain, PhenoGraph and HDBSCAN on the same inputs
-* the release table      this release against the previous one, run by run. The full table is read
-                         when it is found (--release-table); otherwise the part the plates use is
-                         taken from RELEASE_TABLE below. If both exist they must agree, and a result
-                         that is also in final_scorecard.json must be the same there. The false-split
-                         counts of the release before the previous one come from that release's table.
+* the release table      the last release that was timed run by run against the one before it and given
+                         the full set of tables without structure. The full table is read when it is
+                         found (--release-table); otherwise the part the plates use is taken from
+                         RELEASE_TABLE below. If both exist they must agree. The false-split counts of
+                         the release before the previous one come from that release's table.
+
+The release table can be older than the scorecard. Plate 1 then labels its panel B with the release that
+was counted, and plate 2, which is mostly timings, is left as it was.
 
 Each panel title is a statement about the data, so each is checked with claim() before it is drawn:
 if new numbers make a title untrue the script stops instead of drawing it.
@@ -258,10 +262,10 @@ MAPPED = {"megascale.connected_100M_50_mmap": "connected_100M_50", "readme.atlas
 HUNDRED = [("connected_100M_50", "connected_100M_50_l4_3rep", "One connected\ncloud"),
            ("atlas_100M_50", "atlas_100M_50_l4_grouped40", "40 separate\ngroups")]      # table name, scorecard name, label
 
-SPIKED = [("zheng_facs_rare_0p5pct.rare_f1", "Blood cells spiked at 0.5%"),
-          ("zheng_facs_rare_0p2pct.rare_f1", "Blood cells spiked at 0.2%")]
+SPIKED = [("zheng_facs_rare_0p5pct", "Blood cells spiked at 0.5%"), ("zheng_facs_rare_0p2pct", "Blood cells spiked at 0.2%")]
+DENSE = [("zheng2017_pbmc68k", "blood"), ("davie2018_drosophila_57k", "fly brain"), ("macosko2015_retina", "mouse retina")]
 COUNTS = [m.format(n=n) for _, n, ms in FALSE_SPLITS for m in ms]
-SINGLE = COUNTS + [k for k, _ in SPIKED] + ["ood_5pair_auroc", "packed_predict.mix_500k_20k.ood_auroc"]
+SINGLE = COUNTS + [k + ".rare_f1" for k, _ in SPIKED] + ["ood_5pair_auroc", "packed_predict.mix_500k_20k.ood_auroc"]
 
 
 # ------------------------------------------------------------------ numbers
@@ -319,9 +323,20 @@ def summarise(table, earlier=None):
     return json.loads(json.dumps(out))
 
 
+def open_suite(score):
+    """This release on the 17 open single-cell sets, kept in the scorecard under a key that names the release."""
+    return score["open17_v" + score["version"].replace(".", "")]
+
+
 def agree(score, base, table):
     """Stop if a result is given in both files and differs."""
     value, mine = {m["name"]: m["head"] for m in table["metrics"]}, {}
+    if "v" + score["version"] not in (table.get("tag"), table.get("version")):
+        raise SystemExit("The metrics file and final_scorecard.json are from different versions")
+    mine.update({f"open17.{k}.rare_f1": v for k, v in open_suite(score)["rare_5"].items()})
+    for q in ("ari", "rare_f1"):
+        got = [results(score, base, key)[1]["fissure_gpu"].get(q) for key, _, _ in LABELLED]
+        mine[f"readme9.mean_{q}"] = float(np.mean([v for v in got if v is not None]))
     for key, _, _ in LABELLED:
         r = results(score, base, key)[1]["fissure_gpu"]
         mine.update({f"readme.real.{key}.{q}": r[q] for q in ("ari", "nmi", "rare_f1") if q in r})
@@ -346,10 +361,10 @@ def agree(score, base, table):
                 if abs(v - r[q]) > (0.06 if q == "wall_s" else 0.006):
                     wrong.append(f"{name} {q}: {r[q]} and {v}")
     if wrong:
-        raise SystemExit("final_scorecard.json and the release table disagree: " + "; ".join(wrong))
+        raise SystemExit("final_scorecard.json and the metrics file disagree: " + "; ".join(wrong))
 
 
-def load(path_arg, sync):
+def load(path_arg, sync, metrics_arg=None):
     def read(name):
         with open(os.path.join(HERE, name)) as f:
             return json.load(f)
@@ -359,12 +374,15 @@ def load(path_arg, sync):
     def find(version):
         paths = [os.path.join(p, "v" + version.replace(".", "") + "_bench.json") for p in places]
         return next((p for p in paths if os.path.exists(p)), None)
-    path = path_arg or find(score["version"])
+    path = metrics_arg or find(score["version"])
+    if path:
+        with open(path) as f:
+            agree(score, base, json.load(f))
+    path = path_arg or find(RELEASE_TABLE["version"])
     table = RELEASE_TABLE
     if path:
         with open(path) as f:
             full = json.load(f)
-        agree(score, base, full)
         before, earlier = find(full["base_version"]), None
         if before:
             with open(before) as f:
@@ -383,8 +401,6 @@ def load(path_arg, sync):
             i, j = text.index(start) + len(start), text.index(end)
             with open(__file__, "w", encoding="utf-8") as f:
                 f.write(text[:i] + block + text[j:])
-    if table.get("version") != score["version"]:
-        raise SystemExit("The release table and final_scorecard.json are from different versions")
     return score, base, table
 
 
@@ -490,7 +506,7 @@ def plate1(S, B, T, path):
             ax.text(j + 0.5, i + 0.52, txt, ha="center", va="center", fontsize=6.8 if "%" in txt else 7.4, color=ink)
     P.text(1.17, 3.02, "Navy: correct.  Grey %: points left unassigned.  \u2013: not run", color=SOFT)
 
-    # B: false splits in the last three releases
+    # B: false splits in the last three releases that were run on the full set
     def total(names, v):
         found = [T["single"][name][v] for name in names]
         return None if None in found else sum(found)
@@ -531,6 +547,8 @@ def plate1(S, B, T, path):
     ax.set_xticks([0, 50, 100], ["0", "50", "100%"]); ax.tick_params(axis="x", pad=2)
     ax.set_xlabel("False splits (% of runs)", labelpad=2)
     P.text(4.08, 3.29, f"Pale bar: 95% interval for v{T['version']}.  \u2013: not run on these inputs", color=SOFT)
+    if T["version"] != S["version"]:
+        P.text(4.08, 3.415, f"Full set last run on v{T['version']}", color=SOFT)
 
     # C: one big population beside five rare ones
     key = "rare_extreme_50k"
@@ -560,21 +578,22 @@ def plate1(S, B, T, path):
     ax.set_xlabel("Big group kept in one cluster"); ax.set_ylabel("Rare-group F1 (1 = perfect)", labelpad=2)
 
     # D: rare groups in simulated and real data
-    X, M = S["external_validation"]["trachea_gse103354"], S["megascale"]
+    X, M, rare = S["external_validation"]["trachea_gse103354"], S["megascale"], open_suite(S)["rare_5"]
     rows = [("Simulated", None),
             ("0.05% of 1M points", M["atlas_1M_20cls_rare"]["rare_f1"]),
             ("0.05% of 10M points", M["atlas_10M_20cls_rare"]["rare_f1"]),
             ("Five groups in panel C", F["rare_f1"]),
             ("Real cells", None),
-            (SPIKED[0][1], T["single"][SPIKED[0][0]][2]),
+            *((lab, rare[k]) for k, lab in SPIKED),
             ("Airway tuft cells", X["tuft_f1"]), ("Airway neuroendocrine", X["neuroendocrine_f1"]),
-            ("Airway ionocytes", X["ionocyte_f1"]),
-            (SPIKED[1][1], T["single"][SPIKED[1][0]][2])]
+            ("Airway ionocytes", X["ionocyte_f1"])]
+    was = {lab: T["single"][k + ".rare_f1"][2] for k, lab in SPIKED} if T["version"] != S["version"] else {}
+    was = {lab: v for lab, v in was.items() if fix(v, 2) != fix(dict(rows)[lab], 2)}       # only where it moved
     f1 = [v for _, v in rows if v is not None]
     P.title(2.72, y0, "D", claim(all((v > 0.75) != (v < 0.5) for v in f1),
                                  f"Rare groups recovered in {sum(v > 0.75 for v in f1)} of {len(f1)} tests"),
-            "Recovered: F1 score above 0.75")
-    ax = P.ax(4.06, y0 + 0.3, 0.86, 1.6)
+            "Recovered: F1 score above 0.75" + (f".  Open circle: v{T['version'][:-2]}" if was else ""))
+    ax = P.ax(4.06, y0 + 0.3, 0.86, 1.36)
     rows_axis(ax, len(rows), [r[0] if r[1] is not None else "" for r in rows])
     for i, (lab, v) in enumerate(rows):
         if v is None:
@@ -583,10 +602,14 @@ def plate1(S, B, T, path):
             continue
         c = CRIMSON if v < 0.5 else NAVY
         ax.plot([0, v], [i, i], color=c, lw=1.6, alpha=0.35, solid_capstyle="butt")
-        ax.plot(v, i, "o", ms=4.8, mfc=c, mec="white", mew=0.5, clip_on=False, zorder=3)
+        if lab in was:
+            ax.plot(was[lab], i, "o", ms=4.6, mfc="white", mec=GREY, mew=0.9, zorder=3)
+        ax.plot(v, i, "o", ms=4.8, mfc=c, mec="white", mew=0.5, clip_on=False, zorder=4)
         ax.annotate(fix(v, 2), (1, i), xycoords=("axes fraction", "data"), xytext=(6, 0), textcoords="offset points",
                     fontsize=6.8, va="center_baseline", color=c, annotation_clip=False)
-    ax.set_xlim(0, 1.03); ax.set_xticks([0, 0.5, 1], ["0", "0.5", "1"]); ax.set_xlabel("F1 score (1 = perfect)")
+    ax.set_xlim(0, 1.03); ax.set_xticks([0, 0.5, 1], ["0", "0.5", "1"]); ax.set_xlabel("F1 score (1 = perfect)", labelpad=2)
+    P.text(2.866, y0 + 2.1, claim(all(rare[k] < 0.5 for k, _ in DENSE), "Rare types inside dense atlases stay hard:"), color=SOFT)
+    P.text(2.866, y0 + 2.225, ", ".join(f"{lab} {fix(rare[k], 2)}" for k, lab in DENSE), color=SOFT)
 
     # E: three nested levels from one fit
     H = S["hierarchy_consistency"]
@@ -896,17 +919,24 @@ def plate2(S, B, T, path):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--out", default=os.path.join(HERE, "..", "docs"), help="where the two PNG files go")
-    ap.add_argument("--release-table", default=None, help="full release table (JSON); default: look beside this repository")
+    ap.add_argument("--release-table", default=None, help="full release table (JSON); default: look beside this repository "
+                                                          "for the one embedded here")
+    ap.add_argument("--metrics", default=None, help="metrics of this release (JSON), checked against final_scorecard.json; "
+                                                    "default: look beside this repository")
     ap.add_argument("--sync", action="store_true", help="rewrite RELEASE_TABLE in this script from the full table")
     ap.add_argument("--fonts", help="folder of extra .ttf files, for example Liberation Sans where Arial is missing")
     a = ap.parse_args()
     for name in sorted(os.listdir(a.fonts)) if a.fonts else ():
         if name.endswith(".ttf"):
             mpl.font_manager.fontManager.addfont(os.path.join(a.fonts, name))
-    data = load(a.release_table, a.sync)
+    data = load(a.release_table, a.sync, a.metrics)
     os.makedirs(a.out, exist_ok=True)
-    return (plate1(*data, os.path.join(a.out, "fig1_benchmark_overview.png")),
-            plate2(*data, os.path.join(a.out, "fig2_scaling_and_stability.png")))
+    plates = [plate1(*data, os.path.join(a.out, "fig1_benchmark_overview.png"))]
+    if data[2]["version"] == data[0]["version"]:
+        plates.append(plate2(*data, os.path.join(a.out, "fig2_scaling_and_stability.png")))
+    else:
+        print(f"Plate 2 left as it was: v{data[0]['version']} has no release table of its own (latest: v{data[2]['version']})")
+    return plates
 
 
 if __name__ == "__main__":

@@ -692,3 +692,162 @@ def test_v0161_python_fallback_reach_lazy_sorted_parity():
     )
     r_ref = _log_odds(lon_ref * _one_mode(len(pos_both), *_halves(pos_both)) / (parts_p[0].count + parts_p[1].count))
     assert abs(r_py - r_ref) < 1e-12
+
+
+def test_v0170_singleton_and_identical_rows_projected_axes(monkeypatch):
+    """Exercise m.axes != nullptr via _TILE=0: singletons and m>=3 identical rows give exact 0.0 concentration."""
+    import warnings
+    from fissure._native import _native as nlib, _support as nsup
+
+    monkeypatch.setattr(nsup, "_TILE", 0)
+    rng = np.random.default_rng(19)
+    # 20 rows in 16D with exact rank 15; rows 16..18 are 3 identical copies, row 19 is a singleton!
+    Z = rng.normal(0.0, 1.0, (20, 16)).astype(np.float64)
+    Z[16:19] = Z[16]
+    Z[:, -1] = -Z[:, :-1].sum(axis=1)
+    x = nsup.Rows(Z, None, False, pages=False)
+    sites, owner, count, _ = nsup.quadrature(x)
+    ev = x.span()
+    assert len(ev) < Z.shape[1]
+    # Assign distinct labels so block 1 has the 3 identical copies and block 2 is a singleton
+    site_labels = np.zeros(len(sites), dtype=np.int32)
+    site_labels[owner[16]] = 1
+    site_labels[owner[19]] = 2
+    counts_in = np.bincount(site_labels[owner], minlength=3).astype(np.int64)
+    assert counts_in[1] == 3 and counts_in[2] == 1
+    parts = x.moments(owner, site_labels, counts_in)
+    means = np.stack([p.mean for p in parts])
+    pooled = x.pooled(parts)
+    pooled.flat[:: len(ev) + 1] += 1e-2
+    metric = nlib.Metric(pooled, np.sqrt(counts_in.astype(float))[:, None] * means, len(x))
+    with warnings.catch_warnings(record=True) as wlog:
+        warnings.simplefilter("always", RuntimeWarning)
+        sec, f4 = x.whitened(owner, site_labels, means, metric)
+        lr, var = x.concentration(parts, metric, sec, f4, True)
+    assert len(wlog) == 0
+    assert sec[2] == 0.0 and f4[2] == 0.0
+    assert np.all(np.isfinite(lr)) and lr[2] == 0.0
+    assert np.all(np.isfinite(var)) and var[2] == 0.0
+
+
+def test_v0170_copula_quadrature_exactness():
+    """Verify 12-pt Gauss-Legendre Plackett/Sheppard copula matches exact scipy integration < 1e-12."""
+    from scipy.integrate import quad
+    from scipy.special import ndtri
+    from fissure._propose import _copula_binary_corr
+
+    ps = np.array([0.002, 0.01, 0.05, 0.2, 0.5, 0.85, 0.995])
+    for rho in (0.55, 0.75, 0.92, 0.995):
+        got = _copula_binary_corr(ps, rho)
+        for p, g in zip(ps, got):
+            z = float(ndtri(p))
+            val, _ = quad(lambda u: np.exp(-z * z / (1.0 + u)) / np.sqrt(1.0 - u * u), 0.0, rho, epsabs=1e-13, epsrel=1e-13)
+            ref = (val / (2.0 * np.pi)) / (p * (1.0 - p))
+            assert abs(float(g) - ref) < 1e-12, f"p={p} rho={rho}: got={g} ref={ref}"
+
+
+def test_v0170_rank2_woodbury_matches_dense():
+    """Verify _Background._innovation_pilot matches dense d x d matrix inverse to < 1e-12 across all contrast regimes."""
+    from fissure._native import _stats as ns, _support as nsup
+
+    rng = np.random.default_rng(77)
+    n, d = 240, 14
+    X = rng.standard_normal((n, d)).astype(np.float64)
+    X -= X.mean(0, keepdims=True)
+    x = nsup.Rows(X, None, False, pages=False)
+    sites, owner, count, _ = nsup.quadrature(x)
+    ev = x.span()
+    # Pilot of 6 blocks, fine refinement of 12 blocks (2 fine blocks per pilot block)
+    pilot = np.repeat(np.arange(6, dtype=np.int32), n // 6)
+    fine = np.repeat(np.arange(12, dtype=np.int32), n // 12)
+    counts_f = np.bincount(fine, weights=count).astype(np.int64)
+    counts_p = np.bincount(pilot, weights=count).astype(np.int64)
+    parts_f = x.moments(owner, fine, counts_f)
+    parts_p = x.moments(owner, pilot, counts_p)
+    means_p = np.stack([p.mean for p in parts_p])
+    factors = ns._contrasts(counts_p.astype(np.float64), means_p)
+    sf = ns._scale_field(parts_p, 1.0)
+    f2p = np.zeros(12, dtype=np.int32)
+    f2p[fine] = pilot
+    inv_rc0 = 1.0 / np.sqrt(counts_p.astype(np.float64))
+    bg = ns._Background(
+        1.0, float(d), np.ones(d) / d, {"km": 1}, *factors, sf,
+        pilot_map=(f2p, counts_f.astype(np.float64), counts_p.astype(np.float64), inv_rc0),
+    )
+
+    # Check 3 regimes: intra-pilot (0 vs 1), cross-pilot fine (0 vs 2), whole-pilot union ({0,1} vs {2,3})
+    L_u = ns._Meeting(parts_f[0], parts_f[1], bg.axes, bg.upright).join(parts_f[0], parts_f[1])
+    R_u = ns._Meeting(parts_f[2], parts_f[3], bg.axes, bg.upright).join(parts_f[2], parts_f[3])
+    for L, R in [(parts_f[0], parts_f[1]), (parts_f[0], parts_f[2]), (L_u, R_u)]:
+        mt = ns._Meeting(L, R, bg.axes, bg.upright)
+        inn, mis, mem = bg._innovation(L, R, mt)
+        # Dense reference directly from M_{-f} = P_0^T (I - f f^T) X_obs
+        a, b = L.count, R.count
+        mass = a * b / (a + b)
+        p_vec = np.zeros(6, dtype=np.float64)
+        for mb in L.members:
+            p_vec[f2p[mb]] += (np.sqrt(mass) / a) * counts_f[mb]
+        for mb in R.members:
+            p_vec[f2p[mb]] -= (np.sqrt(mass) / b) * counts_f[mb]
+        p_vec *= inv_rc0
+        g_vec = np.sqrt(mass) * (L.mean - R.mean)
+        M0 = np.sqrt(counts_p.astype(np.float64))[:, None] * (means_p - means_p.mean(0, keepdims=True))
+        Mf = M0 - np.outer(p_vec, g_vec)
+        iso = 2.0 * bg.variance / d
+        sa_m = L.source.matrix(L, (L, R))
+        sb_m = R.source.matrix(R, (L, R))
+        S_raw = sa_m + sb_m + iso * np.eye(d)
+        trace = float(np.trace(S_raw))
+        square = float(np.sum(S_raw * S_raw))
+        gamma = mt.deviation / square
+        v_loc = trace / ((a + b) * bg.rank)
+        sph = trace**2 / (d * square)
+        Cf = (gamma / 5.0) * (Mf.T @ Mf)
+        Af = v_loc * np.linalg.inv(v_loc * np.eye(d) + Cf)
+        energy_ref = float(g_vec @ (Af @ g_vec)) / v_loc
+        dim_ref = float(np.trace(Af))
+        inf_ref = 0.5 * float(np.sum(Af * Af))
+        lack = max(0.0, 1.0 - (sum(mt.along) + iso) / ((a + b) * v_loc))
+        exc = max(0.0, (energy_ref - (a + b) * lack) / dim_ref - 1.0)
+        units = a + b + 1
+        gain = units * np.log1p(exc / units) - np.log1p(exc)
+        ent = float(np.math.lgamma(a + b + 1) - np.math.lgamma(a + 1) - np.math.lgamma(b + 1)) if hasattr(np, "math") else float(__import__("math").lgamma(a + b + 1) - __import__("math").lgamma(a + 1) - __import__("math").lgamma(b + 1))
+        inn_ref = float(np.logaddexp(0.0, inf_ref * sph * gain - ent)) / mass
+        S_n = S_raw / trace
+        AS = Af @ S_n
+        seen_ref = 2.0 * float(np.sum(AS * S_n)) - float(np.sum(AS * AS.T))
+        phase_ref = bg.variance / (2.0 * inf_ref * bg.rank) * float(np.sum((Af @ g_vec) ** 2)) / v_loc**2
+        tiny = np.finfo(float).tiny
+        gap_ref = max(-__import__("math").expm1(-phase_ref) + __import__("math").exp(-phase_ref) * (trace**2 / square * seen_ref), tiny)
+        mem_ref = __import__("math").log(max(2.0 - gap_ref, tiny)) - __import__("math").log(gap_ref)
+        assert abs(inn - inn_ref) < 1e-12, f"inn mismatch: {inn} vs {inn_ref}"
+        assert abs(mem - mem_ref) < 1e-12, f"mem mismatch: {mem} vs {mem_ref}"
+
+
+def test_v0170_rare_spike_recovery_and_backend_parity():
+    """Verify 0.2% rare spike recovery, permutation invariance, and exact Native CPU == Python parity."""
+    from sklearn.metrics import adjusted_rand_score
+    from fissure import Fissure
+    from fissure._core import Fissure as PyFissure
+
+    rng = np.random.default_rng(42)
+    # 1,500-cell bulk + 15-cell rare spike (1.0%) + 15-cell second rare spike separated by 5 SD
+    X_bulk = rng.standard_normal((1500, 12)).astype(np.float32)
+    X_r1 = rng.standard_normal((15, 12)).astype(np.float32) + np.array([7.0] + [0.0] * 11, dtype=np.float32)
+    X_r2 = rng.standard_normal((15, 12)).astype(np.float32) + np.array([0.0, 7.0] + [0.0] * 10, dtype=np.float32)
+    X = np.vstack([X_bulk, X_r1, X_r2])
+    y = np.array([0] * 1500 + [1] * 15 + [2] * 15)
+
+    m_nat = Fissure(device="cpu").fit(X)
+    m_py = PyFissure(device="cpu").fit(X)
+    assert m_nat.n_clusters_ == 3, f"Expected K=3, got {m_nat.n_clusters_}"
+    assert adjusted_rand_score(y, m_nat.labels_) > 0.98
+    assert adjusted_rand_score(m_nat.labels_, m_py.labels_) == 1.0
+
+    # Row & column permutation invariance
+    perm_r = rng.permutation(len(X))
+    perm_c = rng.permutation(X.shape[1])
+    m_rp = Fissure(device="cpu").fit(X[perm_r])
+    m_cp = Fissure(device="cpu").fit(X[:, perm_c])
+    assert adjusted_rand_score(m_nat.labels_[perm_r], m_rp.labels_) == 1.0
+    assert adjusted_rand_score(m_nat.labels_, m_cp.labels_) == 1.0

@@ -390,3 +390,127 @@ def propose(w, state=None):
         labels[rows] = group
         group += 1
     return _components(w.indptr, w.indices, labels)
+
+
+_GL_T = np.array([
+    0.009219682876640374, 0.047941371814762570, 0.115048662902847644, 0.206341022856691287,
+    0.316084250500909887, 0.437383295744265549, 0.562616704255734451, 0.683915749499090113,
+    0.793658977143308713, 0.884951337097152356, 0.952058628185237430, 0.990780317123359626,
+], dtype=np.float64)
+_GL_W = np.array([
+    0.023587668193255914, 0.053469662997659215, 0.080039164271673114, 0.101583713361532961,
+    0.116746268269177401, 0.124573522906701395, 0.124573522906701395, 0.116746268269177401,
+    0.101583713361532961, 0.080039164271673114, 0.053469662997659215, 0.023587668193255914,
+], dtype=np.float64)
+
+
+def _copula_binary_corr(p, rho):
+    """Exact Gaussian-copula lag-1 correlation of 1_{Z < Phi^{-1}(p)} at correlation rho."""
+    from scipy.special import ndtri
+    p_c = np.clip(p, 1e-12, 1.0 - 1e-12)
+    z = ndtri(p_c)
+    alpha = math.asin(min(1.0 - 1e-12, max(0.0, rho)))
+    inv_1pu = 1.0 / (1.0 + np.sin(alpha * _GL_T))
+    wt = (alpha / (2.0 * math.pi)) * _GL_W
+    cov = np.exp(-(z * z)[:, None] * inv_1pu[None, :]) @ wt
+    return cov / (p_c * (1.0 - p_c))
+
+
+def _sweep_copy_risk(a, d):
+    """Sweep lowest mode of I - D^{-1/2} W_sub D^{-1/2} (deflated) against Gaussian-copula risk."""
+    m = len(d)
+    if m < 4:
+        return np.empty(0, dtype=np.int64), np.arange(m, dtype=np.int64)
+    local = np.asarray(a.sum(axis=1)).ravel()
+    volume = float(d.sum())
+    root = np.sqrt(d / volume)
+    inv = 1.0 / np.sqrt(d)
+
+    inv_d = 1.0 / d
+    p2 = (a.multiply(a) @ inv_d) * inv_d
+    raw = root * p2
+    initial = raw - root * (root @ raw)
+    raw_norm = float(np.linalg.norm(raw))
+    if raw_norm == 0.0 or float(np.linalg.norm(initial)) <= math.sqrt(np.finfo(np.float64).eps) * raw_norm:
+        return np.empty(0, dtype=np.int64), np.arange(m, dtype=np.int64)
+
+    def apply(x):
+        return x - inv * (a @ (inv * x)) + 2.0 * root * (root @ x)
+
+    op = LinearOperator(a.shape, matvec=apply, dtype=np.float64)
+    vals, vecs = eigsh(op, k=1, which="SA", v0=initial, tol=np.sqrt(np.finfo(np.float64).eps))
+    rho = 1.0 - float(vals[0])
+    if not (0.5 < rho < 1.0 + 1e-9):
+        return np.empty(0, dtype=np.int64), np.arange(m, dtype=np.int64)
+
+    mode = inv * vecs[:, 0]
+    if float(np.sum(d * (mode ** 3))) < 0.0:
+        mode = -mode
+    order = np.argsort(mode, kind="stable")
+    rank = np.empty(m, dtype=np.int32)
+    rank[order] = np.arange(m, dtype=np.int32)
+
+    rows_s = np.repeat(np.arange(m, dtype=np.int32), np.diff(a.indptr))
+    r_src, r_dst = rank[rows_s], rank[a.indices]
+    delta_cut = np.zeros(m, dtype=np.float64)
+    np.add.at(delta_cut, rows_s, np.where(r_dst > r_src, a.data, np.where(r_dst < r_src, -a.data, 0.0)))
+
+    d_ord = d[order]
+    l_ord = local[order]
+    left_v = np.cumsum(d_ord)[:-1]
+    right_v = volume - left_v
+    left_l = np.cumsum(l_ord)[:-1]
+    right_l = float(local.sum()) - left_l
+    cut_v = np.cumsum(delta_cut[order])[:-1]
+
+    valid = (left_v > 0.0) & (right_v > 0.0)
+    valid[0] = False
+    valid[-1] = False
+    if not np.any(valid):
+        return np.empty(0, dtype=np.int64), np.arange(m, dtype=np.int64)
+
+    p = left_v / volume
+    q = right_v / volume
+    pq = p * q
+    r_emp = q * (left_l / left_v) + p * (right_l / right_v) - cut_v / (volume * pq)
+    r_cop = _copula_binary_corr(p, min(rho, 1.0 - 1e-12))
+    gain = np.where(valid & (r_emp > 0.5) & (r_emp > r_cop), pq * (r_emp - r_cop), 0.0)
+    best_t = int(np.argmax(gain))
+    if gain[best_t] > 0.0:
+        return order[:best_t + 1], order[best_t + 1:]
+    return np.empty(0, dtype=np.int64), np.arange(m, dtype=np.int64)
+
+
+def refine(w, pilot):
+    """Self-stopping scale-free neighbor-copy risk refinement of a pilot partition."""
+    degree = np.asarray(w.sum(axis=1)).ravel()
+    z = _components(w.indptr, w.indices, np.asarray(pilot, dtype=np.int32).copy())
+    k_cur = int(z.max()) + 1
+    active = np.ones(k_cur, dtype=bool)
+    while np.any(active):
+        groups = _groups(z)
+        splits = []
+        for c, rows in enumerate(groups):
+            if not active[c] or len(rows) < 4:
+                continue
+            sub = w[rows][:, rows].tocsr()
+            left, _ = _sweep_copy_risk(sub, degree[rows])
+            if len(left):
+                splits.append((c, rows[left]))
+        if not splits:
+            return z
+        z_next = z.copy()
+        fresh = k_cur
+        split_parents = set()
+        for c, side in splits:
+            z_next[side] = fresh
+            fresh += 1
+            split_parents.add(c)
+        z_new = _components(w.indptr, w.indices, z_next)
+        k_new = int(z_new.max()) + 1
+        was_split = np.isin(z, list(split_parents))
+        active = np.zeros(k_new, dtype=bool)
+        active[np.unique(z_new[was_split])] = True
+        z = z_new
+        k_cur = k_new
+    return z

@@ -579,10 +579,11 @@ class Fissure:
             del x, graph, spread
             return self._fit_components(array, index, owner, _canonical_order(cc, sites, count)[0][cc], pages)
 
-        proposal = graph.propose()
+        pilot = graph.propose()
+        proposal = graph.refine(pilot)
         candidates = int(proposal.max()) + 1
         try:
-            z, tested, merges, links, volume = coarsen(x, eigenvalues, owner, count, proposal, graph)
+            z, tested, merges, links, volume = coarsen(x, eigenvalues, owner, count, proposal, graph, pilot=pilot)
         finally:
             if x.blocks is not None:
                 x.blocks.close()
